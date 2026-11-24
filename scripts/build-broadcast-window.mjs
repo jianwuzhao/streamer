@@ -4,7 +4,22 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-if (process.platform === "darwin") {
+if (process.platform === "win32") {
+	const root = dirname(dirname(fileURLToPath(import.meta.url)));
+	const output = join(root, "lib", "DafeiyuWebView2");
+	const temp = mkdtempSync(join(tmpdir(), "dafeiyu-webview2-build-"));
+	rmSync(output, { recursive: true, force: true });
+	try {
+		execFileSync("dotnet", ["build", join(root, "scripts", "windows-broadcast", "DafeiyuBroadcast.csproj"),
+			"--configuration", "Release", "--output", output, "-p:BaseIntermediateOutputPath=" + join(temp, "obj") + "/"],
+			{ stdio: "inherit", windowsHide: true });
+	} catch (error) {
+		rmSync(output, { recursive: true, force: true });
+		throw error;
+	} finally {
+		rmSync(temp, { recursive: true, force: true });
+	}
+} else if (process.platform === "darwin") {
 	const root = dirname(dirname(fileURLToPath(import.meta.url)));
 	const app = join(root, "lib", "DafeiyuBroadcast.app");
 	const contents = join(app, "Contents");

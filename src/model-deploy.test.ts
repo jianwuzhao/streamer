@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { EventEmitter } from 'node:events'
@@ -109,9 +110,11 @@ test('model-deploy：stdout/stderr 跨 chunk 拼行；退出并收齐日志 → 
   try {
     deployer.start()
     const child = children[0]!
-    child.stdout.emit('data', Buffer.from('下载 Ollama v0.40.16（直'))
-    child.stdout.emit('data', Buffer.from('连）\n模型下载：pulling 40%\n'))
-    child.stderr.emit('data', Buffer.from('warn: 复用已运行实例\n'))
+    const output = Buffer.from('下载 Ollama v0.40.16（直连）\n模型下载：pulling 40%\r\n')
+    child.stdout.emit('data', output.subarray(0, 2))
+    child.stderr.emit('data', Buffer.from('warn: 复用'))
+    child.stdout.emit('data', output.subarray(2))
+    child.stderr.emit('data', Buffer.from('已运行实例'))
     child.emit('close', 0)
     const snap = deployer.state()
     assert.equal(snap.status, 'ok')
@@ -366,4 +369,63 @@ test('部署脚本从 Ollama 与 Hugging Face 拉取所选模型，验证后重�
   assert.deepEqual(requestedModels, [gemma, gemma, gemma, ...Array(5).fill(babyBoon)])
   assert.match(verificationPrompts[0]!, /请用中文/)
   assert.match(verificationPrompts[1]!, /Say hello/)
+})
+
+test('模型镜像忽略续传时从头下载，并从含中文和空格的路径导入', async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), '大肥鱼 Ollama-'))
+  const filename = 'mirror.gguf'
+  const dest = join(dataDir, 'ollama', 'models', filename)
+  const weights = Buffer.from('GGUF mirror fixture')
+  const digest = createHash('sha256').update(weights).digest('hex')
+  mkdirSync(join(dataDir, 'ollama', 'models'), { recursive: true })
+  writeFileSync(dest + '.part', weights.subarray(0, 4))
+  t.after(() => rmSync(dataDir, { recursive: true, force: true, maxRetries: 3 }))
+  let range: string | undefined
+  let uploaded: Buffer | undefined
+  let createRequest: unknown
+  const server = createServer(async (req, res) => {
+    if (req.url === '/models/test/mirror/resolve/master/' + filename) {
+      range = req.headers.range
+      return res.writeHead(200, { 'content-length': weights.length }).end(weights)
+    }
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk as Buffer)
+    const body = Buffer.concat(chunks)
+    if (req.url === '/api/version') return res.end('{"version":"0.40.16"}')
+    if (req.url === '/api/show') return res.writeHead(404).end('{}')
+    if (req.url === '/api/blobs/sha256:' + digest) {
+      uploaded = body
+      return res.writeHead(201).end()
+    }
+    if (req.url === '/api/create') {
+      createRequest = JSON.parse(body.toString('utf8'))
+      return res.end('{"status":"success"}\n')
+    }
+    if (req.url === '/api/chat') return res.end('{"message":{"content":"你好"}}')
+    res.writeHead(404).end('{}')
+  })
+  t.after(() => server.close())
+  await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  assert.ok(address && typeof address !== 'string')
+  const base = `http://127.0.0.1:${address.port}`
+  await promisify(execFile)(process.execPath, [fileURLToPath(new URL('../scripts/setup-ollama.mjs', import.meta.url))], {
+    timeout: 10_000,
+    env: {
+      ...process.env,
+      DAFEIYU_DATA_DIR: dataDir,
+      DAFEIYU_OLLAMA_MODEL: 'qwen3:4b',
+      DAFEIYU_OLLAMA_URL: base,
+      DAFEIYU_OLLAMA_PROXY: 'direct',
+      DAFEIYU_OLLAMA_SOURCE: '',
+      DAFEIYU_MODELSCOPE_BASE: base,
+      DAFEIYU_MODELSCOPE_REPO: 'test/mirror',
+      DAFEIYU_MODELSCOPE_FILE: filename,
+    },
+  })
+  assert.equal(range, 'bytes=4-')
+  assert.deepEqual(uploaded, weights)
+  assert.deepEqual(createRequest, { model: 'qwen3:4b', files: { [filename]: 'sha256:' + digest } })
+  assert.equal(existsSync(dest), false)
+  assert.equal(existsSync(dest + '.part'), false)
 })

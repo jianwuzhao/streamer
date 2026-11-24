@@ -1,13 +1,61 @@
-name: Verify Ollama deployment on Windows
+name: Verify Windows compatibility
 
 on:
+  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  compatibility:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    env:
+      DAFEIYU_WINDOWS_SMOKE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm build
+      - name: Ensure WebView2 Runtime is installed
+        shell: pwsh
+        run: |
+          $id = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $keys = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$id",
+                  "HKCU:\Software\Microsoft\EdgeUpdate\Clients\$id"
+          $installed = $keys | ForEach-Object { Get-ItemPropertyValue -LiteralPath $_ -Name pv -ErrorAction SilentlyContinue } |
+            Where-Object { $_ -and $_ -ne '0.0.0.0' }
+          if (!$installed) {
+            $installer = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
+            Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $installer
+            $process = Start-Process $installer -ArgumentList '/silent', '/install' -Wait -PassThru
+            if ($process.ExitCode -ne 0) { throw "WebView2 Runtime installer exited with $($process.ExitCode)" }
+          }
+      - run: node --test src/installer/windows-smoke.test.ts src/model-deploy.test.ts src/host-api.test.ts src/platform/douyin-browser.test.ts src/avatar/role-assets-sync.test.ts src/training/training.test.ts
+      - run: pnpm test:worker
+      - name: Verify Windows release package
+        shell: pwsh
+        run: |
+          $destination = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'plugin-package')
+          npm pack --ignore-scripts --pack-destination $destination.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archive = Get-ChildItem -LiteralPath $destination.FullName -Filter '*.tgz'
+          node scripts/verify-release-package.mjs $archive.FullName
   deploy:
+    if: github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:

@@ -2881,7 +2881,8 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 					playing.startTimer = setTimeout(() => {
 						if (active.current === playing && context.state === "running") {
 							setPhase("speaking");
-							setNote("正在朗读 · " + result.result.voiceName);
+							setNote("正在朗读 · " + result.result.voiceName +
+								(result.result.source === "reference" ? "（本地参考音色）" : "（系统音色）"));
 						}
 					}, 25);
 					return;
@@ -3511,7 +3512,11 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 		}, []);
 		const outputLayout = preview?.scene?.broadcastLayout || "portrait";
 		useEffect(() => {
-			if (preview) window.webkit?.messageHandlers?.stageLayout?.postMessage(outputLayout);
+			if (preview) {
+				window.webkit?.messageHandlers?.stageLayout?.postMessage(outputLayout);
+				window.dafeiyuStageLayout?.(outputLayout).catch(() => {});
+				window.chrome?.webview?.postMessage("layout:" + outputLayout);
+			}
 		}, [outputLayout, !!preview]);
 		const persona = preview?.persona;
 		const live = preview?.liveStatus === "live_confirmed";
@@ -3522,6 +3527,7 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 
 		useEffect(() => {
 			window.webkit?.messageHandlers?.broadcastReady?.postMessage("ready");
+			window.chrome?.webview?.postMessage("ready");
 		}, []);
 
 		useEffect(() => {
@@ -3824,7 +3830,7 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 	const FEED_STATE = {
 		unconfigured: "尚未配置直播间或互动源", invalid: "转发源配置不完整",
 		waiting: "等待直播间互动", connected: "正在接收直播互动", error: "连接中断，正在重连",
-		protocol: "互动消息解析失败，正在等待新数据", browser_error: "无法启动采集 Chrome，正在重试",
+		protocol: "互动消息解析失败，正在等待新数据", browser_error: "无法启动采集浏览器，正在重试",
 		room_error: "直播间无法打开，请核对链接",
 		room_offline: "抖音房间未开播或已结束，正在重试",
 	};

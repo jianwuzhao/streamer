@@ -6,7 +6,24 @@ on:
 permissions:
   contents: write
 jobs:
+  webview2:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - run: node scripts/build-broadcast-window.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: webview2-broadcast
+          path: lib/DafeiyuWebView2
+          if-no-files-found: error
   release:
+    needs: webview2
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -23,11 +40,15 @@ jobs:
       - run: pnpm test
       - run: pnpm test:worker
       - run: pnpm build
+      - uses: actions/download-artifact@v4
+        with:
+          name: webview2-broadcast
+          path: lib/DafeiyuWebView2
       - name: Create and verify package
         run: |
           mkdir -p artifacts/release
           npm pack --ignore-scripts --pack-destination artifacts/release
-          node scripts/verify-release-package.mjs artifacts/release/*.tgz
+          node scripts/verify-release-package.mjs artifacts/release/*.tgz --with-webview2
           cd artifacts/release
           shasum -a 256 *.tgz > SHA256SUMS
       - name: Publish release

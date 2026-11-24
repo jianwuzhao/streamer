@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { createReadStream, closeSync, openSync, writeSync } from 'node:fs'
 import { access, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { request } from 'node:http'
+import { machine } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as wait } from 'node:timers/promises'
@@ -35,6 +36,15 @@ function windowsTool(...segments) {
   return process.env.SystemRoot ? join(process.env.SystemRoot, 'System32', ...segments) : segments.at(-1)
 }
 
+function runtimeArch(env) {
+  if (!windows || process.arch === 'arm64') return process.arch
+  // The DSH host can run an emulated Node executable on Windows on ARM.
+  const native = (env.PROCESSOR_ARCHITEW6432 || machine()).toLowerCase()
+  if (native === 'arm64' || native === 'aarch64') return 'arm64'
+  if (native === 'amd64' || native === 'x86_64') return 'x64'
+  return process.arch
+}
+
 function macProxy() {
   if (process.platform !== 'darwin') return ''
   const { stdout } = spawnSync('/usr/sbin/scutil', ['--proxy'], { encoding: 'utf8' })
@@ -50,7 +60,8 @@ function macProxy() {
 
 function environment() {
   const selected = process.env.DAFEIYU_OLLAMA_PROXY ??
-    (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy || macProxy())
+    (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy ||
+      (windows ? process.env.HTTP_PROXY : macProxy()))
   // Windows 环境变量不区分大小写，规范化后再覆盖代理和服务的启动参数。
   const env = windows
     ? Object.fromEntries(Object.entries(process.env).map(([key, value]) => [key.toUpperCase(), value]))
@@ -82,6 +93,7 @@ async function installed(candidates) {
       return file
     } catch { /* Try the next install location. */ }
   }
+  return null
 }
 
 function gb(bytes) {
@@ -147,6 +159,7 @@ async function downloadGguf(url, dest) {
       watchdog = setTimeout(() => controller.abort(new Error('下载停滞超过 60 秒')), 60_000)
     }
     try {
+      reset()
       const res = await fetch(url, {
         ...(start > 0 ? { headers: { range: `bytes=${start}-` } } : {}),
         redirect: 'follow',
@@ -155,8 +168,15 @@ async function downloadGguf(url, dest) {
       if (res.status === 404) {
         throw Object.assign(new Error('ModelScope 上未找到该模型文件（404）：请检查 DAFEIYU_MODELSCOPE_REPO / DAFEIYU_MODELSCOPE_FILE'), { fatal: true })
       }
-      if (!res.ok || (start > 0 && res.status !== 206)) throw new Error(`HTTP ${res.status}`)
+      if (start > 0 && res.status === 416) {
+        await rm(part, { force: true })
+        throw new Error('历史分片超出服务器范围，将重新下载')
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const resumed = start > 0 && res.status === 206
+      if (res.status === 206 && !res.headers.get('content-range')?.startsWith(`bytes ${start}-`)) {
+        throw new Error('服务器返回的续传位置不匹配')
+      }
       if (!resumed) start = 0
       const total = Number(res.headers.get('content-length') || 0) + (resumed ? start : 0)
       console.log(`开始下载模型权重（ModelScope 直连，无需代理）${resumed ? `，续传自 ${gb(start)}` : ''}`)
@@ -194,9 +214,11 @@ async function downloadGguf(url, dest) {
       console.log(`下载中断（${error.message}），第 ${attempt + 1} 次续传重试…`)
       await wait(2_000)
     } finally {
+      controller.abort()
       clearTimeout(watchdog)
     }
   }
+  throw new Error('ModelScope 下载失败：重试次数已用尽')
 }
 
 /** 把权重流式推送进本地 Ollama blob 存储（loopback POST /api/blobs/:digest，不占内存）。 */
@@ -216,7 +238,10 @@ function pushBlob(base, digest, file) {
           })
         })
         req.on('error', reject)
-        createReadStream(file).pipe(req)
+        const source = createReadStream(file)
+        source.on('error', (error) => req.destroy(error))
+        req.on('close', () => source.destroy())
+        source.pipe(req)
       },
       reject,
     )
@@ -278,20 +303,22 @@ async function extractArchive(file, payload, env) {
 async function install(env) {
   const executable = windows ? 'ollama.exe' : process.platform === 'linux' ? 'bin/ollama' : 'ollama'
   const target = join(root, release)
-  const standardApp = process.platform === 'darwin' ? ['/Applications/Ollama.app/Contents/Resources/ollama'] : []
+  const standardApp = process.platform === 'darwin' ? ['/Applications/Ollama.app/Contents/Resources/ollama'] : [] // dsh-skip-sensitive
   const name = windows ? 'ollama.exe' : 'ollama'
+  const localAppData = env.LOCALAPPDATA || (env.USERPROFILE ? join(env.USERPROFILE, 'AppData', 'Local') : '')
+  const windowsApp = windows && localAppData ? [join(localAppData, 'Programs', 'Ollama', name)] : []
   const bin = await installed([
     join(target, executable),
     ...(env.PATH || '').split(delimiter).filter(Boolean).map((entry) => join(windows ? entry.replace(/^"|"$/g, '') : entry, name)),
     ...standardApp,
-    ...(windows && env.LOCALAPPDATA ? [join(env.LOCALAPPDATA, 'Programs', 'Ollama', name)] : []),
+    ...windowsApp,
   ])
   if (bin) {
     console.log(`复用已安装的 Ollama：${bin}`)
     return bin
   }
 
-  const asset = archives[`${process.platform}-${process.arch}`]
+  const asset = archives[`${process.platform}-${runtimeArch(env)}`]
   if (!asset) throw new Error('当前系统架构没有预置安装包，请安装 Ollama 后重试。')
   const [filename, expected] = asset
   const staging = await mkdtemp(join(root, 'install-'))

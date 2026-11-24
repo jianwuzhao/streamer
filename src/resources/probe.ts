@@ -33,7 +33,7 @@ export class NvidiaSmiProbe implements ResourceProbe {
       const { stdout } = await execFileAsync('nvidia-smi', [
         '--query-gpu=memory.total,memory.used,memory.free,utilization.gpu',
         '--format=csv,noheader,nounits',
-      ])
+      ], { windowsHide: true, timeout: 2500 })
       const line = stdout.trim().split('\n')[0]
       if (line === undefined) return null
       const parts = line.split(',').map((s) => Number.parseFloat(s.trim()))

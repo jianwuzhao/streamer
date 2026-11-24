@@ -1,6 +1,6 @@
 /**
  * 参考音色本地合成（role-voices 运行时，零切片音色克隆内核）：
- * - 只用数据目录内自建的本地运行时（data/role-voices/.venv/bin/python，不经
+ * - 只用数据目录内自建的本地虚拟环境（不经
  *   PATH 搜索），驱动随插件分发的固定版本助手脚本 scripts/synthesize-role-voice.py
  *   （packageDir 定位）；全程无 shell（execFile 传参数组）、无网络。
  * - argv 中只出现「受信任路径」：模型目录 / 参考音频路径由白名单档案 id 与
@@ -28,6 +28,12 @@ export const ROLE_VOICE_HELPER = 'scripts/synthesize-role-voice.py'
 
 /** 单次合成超时：本地模型推理较慢，给足 90s；超时 SIGKILL。 */
 export const REFERENCE_VOICE_TIMEOUT_MS = 90_000
+export const REFERENCE_VOICE_FIRST_AUDIO_MS = process.platform === 'win32' ? 15_000 : 4_500
+
+export function referenceVoiceEnvironment() {
+  return { ...process.env, HF_HUB_OFFLINE: '1', HF_HUB_DISABLE_TELEMETRY: '1', TRANSFORMERS_OFFLINE: '1',
+    PYTHONIOENCODING: 'utf-8' }
+}
 
 /** 输出 WAV 上限（与 role-speech / 模型文件下发同一 24MB 口径）。 */
 export const REFERENCE_VOICE_MAX_OUTPUT_BYTES = 24 * 1024 * 1024
@@ -73,9 +79,11 @@ function isRegularFile(p: string): boolean {
  * 缺任一返回 null（未安装 → 调用方降级，不报错）。
  */
 export function resolveReferenceVoiceRuntime(dataDir: string, profileId: string): ReferenceVoiceRuntime | null {
+  if (!['xiaxia', 'lubai', 'guyu', 'beila'].includes(profileId)) return null
   const root = join(dataDir, 'role-voices')
-  const pythonBin = join(root, '.venv', 'bin', 'python')
-  const modelDir = join(root, 'model')
+  const windows = process.platform === 'win32'
+  const pythonBin = join(root, '.venv', ...(windows ? ['Scripts', 'python.exe'] : ['bin', 'python']))
+  const modelDir = join(root, windows ? 'model-torch' : 'model')
   const referenceWav = join(root, 'references', `${profileId}.wav`)
   if (
     !isRegularFile(pythonBin) ||
@@ -169,7 +177,8 @@ export async function synthesizeReferenceVoice(
         timeout: REFERENCE_VOICE_TIMEOUT_MS,
         killSignal: 'SIGKILL',
         maxBuffer: 4 * 1024 * 1024,
-        env: { ...process.env, HF_HUB_OFFLINE: '1', HF_HUB_DISABLE_TELEMETRY: '1', TRANSFORMERS_OFFLINE: '1' },
+        env: referenceVoiceEnvironment(),
+        windowsHide: true,
       })
     } catch (err) {
       if (isTimeout(err)) {
@@ -197,7 +206,7 @@ export async function synthesizeReferenceVoice(
     assertWavContainer(wav)
     return wav
   } finally {
-    if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {})
+    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {})
     inFlight = false
   }
 }

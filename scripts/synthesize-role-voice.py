@@ -10,23 +10,76 @@ from threading import Event, Thread
 from pathlib import Path
 import wave
 
-import mlx.core as mx
 import numpy as np
-from mlx_audio.tts.utils import load_model
 
 
 ROLES = {"xiaxia", "lubai", "guyu", "beila"}
 
 
+class TorchVoice:
+    sample_rate = 24000
+
+    def __init__(self, model_path):
+        import torch
+        from qwen_tts import Qwen3TTSModel
+
+        self.torch = torch
+        cuda = torch.cuda.is_available()
+        self.model = Qwen3TTSModel.from_pretrained(
+            str(model_path), local_files_only=True, device_map="cuda:0" if cuda else "cpu",
+            dtype=torch.float16 if cuda else torch.float32, attn_implementation="sdpa",
+        )
+        self.prompts = {}
+
+    def generate(self, text, reference, transcript, max_tokens):
+        import soundfile
+
+        stamp = (reference.stat().st_mtime_ns, transcript)
+        if reference not in self.prompts or self.prompts[reference][0] != stamp:
+            samples, rate = soundfile.read(str(reference), dtype="float32")
+            prompt = self.model.create_voice_clone_prompt(
+                ref_audio=(samples, rate), ref_text=transcript, x_vector_only_mode=not transcript,
+            )
+            self.prompts[reference] = (stamp, prompt)
+        self.torch.manual_seed(42)
+        audio, rate = self.model.generate_voice_clone(
+            text=text, language="Chinese", voice_clone_prompt=self.prompts[reference][1],
+            max_new_tokens=max_tokens,
+        )
+        if rate != self.sample_rate:
+            raise ValueError(f"Unexpected sample rate: {rate}")
+        samples = np.asarray(audio[0], dtype=np.float32).reshape(-1)
+        frames_per_chunk = self.sample_rate * 32 // 100
+        for start in range(0, samples.size, frames_per_chunk):
+            yield samples[start:start + frames_per_chunk]
+
+
+def load_model(path):
+    if sys.platform == "win32":
+        return TorchVoice(path)
+    from mlx_audio.tts.utils import load_model as load_mlx_model
+    return load_mlx_model(str(path))
+
+
+def generate_audio(model, text, reference, transcript, max_tokens, stream):
+    if isinstance(model, TorchVoice):
+        yield from model.generate(text, reference, transcript, max_tokens)
+        return
+    import mlx.core as mx
+
+    mx.random.seed(42)
+    for part in model.generate(
+        text, lang_code="chinese", ref_audio=str(reference), ref_text=transcript,
+        max_tokens=max_tokens, stream=stream, streaming_interval=0.32,
+    ):
+        yield part.audio
+
+
 def generate_pcm(model, text, reference, *, stream=False):
     transcript_file = reference.with_suffix(".txt")
     transcript = transcript_file.read_text(encoding="utf-8").strip() if transcript_file.is_file() else None
-    mx.random.seed(42)
-    for part in model.generate(
-        text, lang_code="chinese", ref_audio=str(reference), ref_text=transcript or None,
-        max_tokens=min(2048, 32 * len(text) + 96), stream=stream, streaming_interval=0.32,
-    ):
-        samples = np.asarray(part.audio, dtype=np.float32).reshape(-1)
+    for audio in generate_audio(model, text, reference, transcript or None, min(2048, 32 * len(text) + 96), stream):
+        samples = np.asarray(audio, dtype=np.float32).reshape(-1)
         if samples.size:
             yield (np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes()
 
@@ -63,7 +116,7 @@ def worker(model_path, references):
 
     Thread(target=receive, daemon=True).start()
     with redirect_stdout(sys.stderr):
-        model = load_model(str(model_path))
+        model = load_model(model_path)
         send(type="ready", sampleRate=model.sample_rate)
         while not stdin_closed.is_set():
             item = requests.get()
@@ -112,7 +165,7 @@ def main():
     text = args.text_file.read_text(encoding="utf-8").strip()
     if not 1 <= len(text) <= 500:
         parser.error("text must contain 1–500 characters")
-    model = load_model(str(args.model))
+    model = load_model(args.model)
     with wave.open(str(args.output), "wb") as output:
         output.setnchannels(1)
         output.setsampwidth(2)

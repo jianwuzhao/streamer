@@ -54,6 +54,8 @@ export function jobPayloadHash(spec: Omit<TrainingJobSpec, 'decision'>): string 
     .digest('hex')
 }
 
+export const DEFAULT_TRAINING_PYTHON = process.platform === 'win32' ? 'python.exe' : 'python3'
+
 /** 启动训练 worker 并等待最终回执（超时即取消进程，回执 timeout 错误）。 */
 export function runTrainingWorker(
   spec: TrainingJobSpec,
@@ -66,12 +68,13 @@ export function runTrainingWorker(
   },
 ): Promise<{ events: readonly WorkerEvent[]; receipt: TrainingReceipt | null; exitCode: number | null }> {
   return new Promise((resolve, reject) => {
-    const command = opts.command ?? 'python3'
+    const command = opts.command ?? DEFAULT_TRAINING_PYTHON
     const args = opts.args ?? ['worker.py']
     const child = spawn(command, args, {
       cwd: opts.cwd,
-      env: { ...process.env, ...(opts.env ?? {}) },
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8', ...(opts.env ?? {}) },
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
     })
     const events: WorkerEvent[] = []
     let receipt: TrainingReceipt | null = null
@@ -85,8 +88,8 @@ export function runTrainingWorker(
     }, opts.timeoutMs)
     timer.unref?.()
 
-    child.stdout.on('data', (chunk: Buffer) => {
-      stdoutBuf += chunk.toString('utf8')
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+      stdoutBuf += chunk
       let nl: number
       while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
         const line = stdoutBuf.slice(0, nl).trim()
@@ -107,8 +110,8 @@ export function runTrainingWorker(
         }
       }
     })
-    child.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8')
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+      stderr += chunk
     })
     child.on('error', (err) => {
       clearTimeout(timer)

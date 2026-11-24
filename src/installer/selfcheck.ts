@@ -5,6 +5,7 @@
 import { statSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { loadConfig } from '../config.ts'
+import { DEFAULT_TRAINING_PYTHON } from '../training/worker.ts'
 
 export interface CheckItem {
   readonly id: string
@@ -41,7 +42,7 @@ export async function runSelfCheck(opts: {
 
   // 2. Python worker（dry-run 零依赖）
   try {
-    const out = execFileSync('python3', ['--version'], { encoding: 'utf8' }).trim()
+    const out = execFileSync(DEFAULT_TRAINING_PYTHON, ['--version'], { encoding: 'utf8', windowsHide: true, timeout: 5000 }).trim()
     items.push({ id: 'python_worker', label: 'Python 3（训练 worker）', ok: true, detail: out })
   } catch (err) {
     items.push({
@@ -98,7 +99,8 @@ export async function runSelfCheck(opts: {
   let gpuOk = false
   let gpuDetail = '未检测到 NVIDIA GPU'
   try {
-    const out = execFileSync('nvidia-smi', ['--query-gpu=memory.total', '--format=csv,noheader,nounits'], { encoding: 'utf8' })
+    const out = execFileSync('nvidia-smi', ['--query-gpu=memory.total', '--format=csv,noheader,nounits'],
+      { encoding: 'utf8', windowsHide: true, timeout: 5000 })
     const mb = Number.parseInt(out.trim().split('\n')[0] ?? '0', 10)
     gpuOk = mb >= 8 * 1024 - 512
     gpuDetail = gpuOk ? `约 ${mb}MB 显存` : `显存 ${mb}MB 不足 8GB 预算`

@@ -308,6 +308,7 @@ export function createPlugin(ctx: DafeiyuPluginContext = {}): DafeiyuPluginHandl
     arbiter,
     policy,
     samples: trainingSamples,
+    workerCwd: join(packageDir(), 'training-worker'),
     championReleaseId: releaseController.activeReleaseId() ?? 'rel-baseline',
   })
   const identity = new ViewerIdentity(db)

@@ -8,6 +8,7 @@ import { handleAvatarGetRoute } from '../host-api-avatar.ts'
 import { handleDataGetRoute } from '../host-api-data.ts'
 import { json } from '../host-api-shared.ts'
 import type { DafeiyuPluginHandle } from '../index.ts'
+import { launchWindowsBroadcastWindow } from './windows-broadcast-window.ts'
 
 const LOCAL_HOST = '127.0.0.1'
 const COOKIE = 'dafeiyu_stage' // dsh-skip-sensitive
@@ -26,6 +27,8 @@ interface WindowSession {
   server: Server
   viewers: Set<ServerResponse>
   started?: Promise<void>
+  abort: AbortController
+  focus?: () => Promise<void>
   child?: ChildProcessWithoutNullStreams
   frame?: { receivedAt: number; profileId: string; speaking: boolean; subtitle: string; captionProgress: number | undefined; level: number; safe: boolean; form: number; sampledAt: number; listening: boolean; version: number }
   /** 本次播放版本：切角色/打断/紧急停止时递增，旧版本帧一律拒收 */
@@ -34,7 +37,7 @@ interface WindowSession {
   versionKey: string
 }
 
-/** The native viewer has a private loopback origin with read-only access to stage data and assets. */
+/** The viewer has a private loopback origin with read-only access to stage data and assets. */
 export class BroadcastWindow {
   private session: WindowSession | undefined
   private readonly handle: DafeiyuPluginHandle
@@ -48,8 +51,10 @@ export class BroadcastWindow {
   }
 
   async open(owner: string): Promise<void> {
-    if (process.platform !== 'darwin') throw new Error('独立播出窗口目前支持 macOS')
-    if (!existsSync(this.executable)) throw new Error('当前插件包缺少播出窗口，请在 Mac 上重新构建并重载插件')
+    if (process.platform !== 'darwin' && process.platform !== 'win32') throw new Error('独立播出窗口目前支持 macOS 和 Windows')
+    if (process.platform === 'darwin' && !existsSync(this.executable)) {
+      throw new Error('当前插件包缺少播出窗口，请在 Mac 上重新构建并重载插件')
+    }
     const existing = this.session
     if (existing) {
       await existing.started
@@ -61,7 +66,8 @@ export class BroadcastWindow {
         existing.owner = owner
         this.interrupt(owner)
       }
-      existing.child?.stdin.write('show\n')
+      if (existing.focus) await existing.focus()
+      else existing.child?.stdin.write('show\n')
       return
     }
 
@@ -73,7 +79,7 @@ export class BroadcastWindow {
     })
     const session: WindowSession = {
       owner, server, openedAt: Date.now(), token: randomBytes(32).toString('hex'), viewers: new Set(),
-      playbackVersion: 1, versionKey: this.stageKey(),
+      playbackVersion: 1, versionKey: this.stageKey(), abort: new AbortController(),
     }
     this.session = session
     server.on('error', () => this.dispose(session))
@@ -158,6 +164,7 @@ export class BroadcastWindow {
   dispose(session = this.session): void {
     if (!session || this.session !== session) return
     this.session = undefined
+    session.abort.abort()
     for (const viewer of session.viewers) viewer.destroy()
     session.viewers.clear()
     session.server.close()
@@ -181,6 +188,13 @@ export class BroadcastWindow {
       throw new Error('播出窗口已关闭')
     }
 
+    const url = new URL(`http://${LOCAL_HOST}:${address.port}/`)
+    url.searchParams.set('token', session.token)
+    url.searchParams.set('layout', this.handle.settings.getScene().broadcastLayout)
+    if (process.platform === 'win32') {
+      session.focus = await launchWindowsBroadcastWindow(this.root, url, session.abort.signal, () => this.dispose(session))
+      return
+    }
     const child = session.child = spawn(this.executable, [], { stdio: 'pipe' })
     child.stderr.resume()
     child.stdin.on('error', () => {})
@@ -207,7 +221,7 @@ export class BroadcastWindow {
       child.on('error', stopped)
       child.on('exit', stopped)
       child.stdout.on('data', ready)
-      child.stdin.write(`http://${LOCAL_HOST}:${address.port}/?token=${session.token}&layout=${this.handle.settings.getScene().broadcastLayout}\n`)
+      child.stdin.write(`${url.href}\n`)
     })
   }
 

@@ -13,6 +13,8 @@
 import { type ChildProcess, type SpawnOptions, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
+import type { Readable } from 'node:stream'
 import localModels from '../config/local-models.json' with { type: 'json' }
 
 /** Ollama 安装状态（面板「未安装提示」数据源）：服务可达 + 目标模型已导入。 */
@@ -100,7 +102,6 @@ export type SpawnFn = (command: string, args: readonly string[], options: SpawnO
 export class LocalModelDeployer {
   private child: ChildProcess | null = null
   private log: string[] = []
-  private partial = ''
   private snapshot: DeploySnapshot
   private selectedModel: string
   private switching = false
@@ -219,7 +220,6 @@ export class LocalModelDeployer {
       return this.snapshot
     }
     this.log = []
-    this.partial = ''
     const env = process.platform === 'win32'
       ? Object.fromEntries(Object.entries(process.env).map(([key, value]) => [key.toUpperCase(), value]))
       : process.env
@@ -247,12 +247,7 @@ export class LocalModelDeployer {
       error: null,
       log: [],
     }
-    const ingest = (chunk: Buffer | string): void => {
-      if (this.child !== child) return
-      this.partial += chunk.toString('utf8')
-      // 按 CR/LF 分割：兼容 curl --progress-bar 等 CR 回车刷新的单行进度输出独立成行
-      const lines = this.partial.split(/[\r\n]+/)
-      this.partial = lines.pop() ?? ''
+    const append = (lines: string[]) => {
       for (const line of lines) {
         if (line === '') continue
         this.log.push(line)
@@ -260,13 +255,28 @@ export class LocalModelDeployer {
       }
       this.snapshot = { ...this.snapshot, log: [...this.log] }
     }
-    child.stdout?.on('data', ingest)
-    child.stderr?.on('data', ingest)
+    const capture = (stream: Readable | null) => {
+      const decoder = new StringDecoder('utf8')
+      let partial = ''
+      stream?.on('data', (chunk: Buffer | string) => {
+        if (this.child !== child) return
+        partial += decoder.write(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
+        // CR 进度更新和 CRLF 日志都按行显示。
+        const lines = partial.split(/[\r\n]+/)
+        partial = lines.pop() ?? ''
+        append(lines)
+      })
+      return () => append([partial + decoder.end()])
+    }
+    const flushOutput = [capture(child.stdout), capture(child.stderr)]
     child.once('error', (err: Error) => {
-      if (this.child === child) this.finish('failed', err.message)
+      if (this.child !== child) return
+      for (const flush of flushOutput) flush()
+      this.finish('failed', err.message)
     })
     child.once('close', (code: number | null) => {
       if (this.child !== child) return
+      for (const flush of flushOutput) flush()
       if (code !== 0) return this.finish('failed', `部署进程退出码 ${code ?? '已中断'}`)
       try {
         this.activate(model)
@@ -293,11 +303,6 @@ export class LocalModelDeployer {
   }
 
   private finish(status: 'ok' | 'failed', error: string | null): void {
-    if (this.partial !== '') {
-      this.log.push(this.partial)
-      if (this.log.length > MAX_LOG_LINES) this.log.shift()
-      this.partial = ''
-    }
     this.child = null
     this.snapshot = {
       ...this.snapshot,

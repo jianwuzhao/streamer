@@ -1,10 +1,10 @@
 /**
- * macOS 角色语音后端（preview/role-speech 的合成内核）：
- * - 只用本机 `/usr/bin/say`（execFile 传参数组，无 shell、无网络、无远程调用）；
+ * 角色语音后端。macOS 使用 `/usr/bin/say`，Windows 使用本机 WinRT 中文音色。
+ * - execFile 传参数组，无 shell、无网络、无远程调用；
  * - 文本一律经 UTF-8 临时文件 `-f` 喂入，正文永不出现在 argv（杜绝 `--`/`-r` 等旗标注入）；
  * - 输出 WAV（`--data-format=LEI16@22050` + `.wav` 扩展名 → RIFF/WAVE 16-bit PCM），
  *   已在本机 macOS 26.6 实测（详见下方「实测」注释）；
- * - 角色音色为固定映射（白名单 4 个档案 id），音色缺失时显式报错——`say` 对未知
+ * - macOS 角色音色按档案映射，音色缺失时显式报错——`say` 对未知
  *   音色名会静默回落系统默认音色且退出码为 0，因此必须先解析 `say -v ?` 确认
  *   「显示名 + zh-CN 区域」确实安装，绝不能只看退出码；
  * - 临时文件落在 `os.tmpdir()` 下的独立 mkdtemp 目录，读回后 finally 一律清理；
@@ -28,6 +28,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { WINDOWS_POWERSHELL, windowsSpeechCommand } from './windows-speech.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -224,13 +225,14 @@ export class RoleSpeechService {
 
   /** 平台与二进制是否可用（快速失败，不启动合成）。 */
   platformSupported(): { ok: boolean; reason: string | null } {
-    if (process.platform !== 'darwin') {
-      return { ok: false, reason: `角色语音仅支持 macOS（/usr/bin/say），当前平台为 ${process.platform}` }
+    if (process.platform !== 'darwin' && process.platform !== 'win32') {
+      return { ok: false, reason: `角色语音支持 macOS 和 Windows，当前平台为 ${process.platform}` }
     }
+    const bin = process.platform === 'win32' ? WINDOWS_POWERSHELL : this.sayBin
     try {
-      if (!statSync(this.sayBin).isFile()) return { ok: false, reason: `未找到 ${this.sayBin}` }
+      if (!statSync(bin).isFile()) return { ok: false, reason: `未找到 ${bin}` }
     } catch {
-      return { ok: false, reason: `未找到 ${this.sayBin}` }
+      return { ok: false, reason: `未找到 ${bin}` }
     }
     return { ok: true, reason: null }
   }
@@ -293,21 +295,16 @@ export class RoleSpeechService {
     this.inFlight += 1
     try {
       const style = profileId === 'dsh-pet' && voiceId ? DESKPET_STYLES.get(voiceId) : undefined
-      return await this.run(style ? { ...voice, ...style, voiceName: style.sayVoice } : voice, normalized, allowSystemFallback)
+      const selected = style ? { ...voice, ...style, voiceName: style.sayVoice } : voice
+      return await this.run(selected, normalized, allowSystemFallback, profileId === 'dsh-pet' && voiceId === 'chen-lang')
     } finally {
       this.inFlight -= 1
     }
   }
 
-  private async run(voice: RoleSpeechVoice, text: string, allowSystemFallback: boolean): Promise<RoleSpeechResult> {
-    // 音色可用性必须显式确认：say 对未知音色名会静默回落默认音色且退出码为 0
-    let voices: Set<string>
-    try {
-      voices = await this.installedVoices()
-    } catch (err) {
-      if (err instanceof RoleSpeechError) throw err
-      throw new RoleSpeechError('voice_unavailable', `无法确认系统音色：${describe(err)}`)
-    }
+  private async macVoice(voice: RoleSpeechVoice, allowSystemFallback: boolean): Promise<RoleSpeechVoice> {
+    // say 对未知音色名会静默回落默认音色且退出码为 0。
+    const voices = await this.installedVoices()
     if (allowSystemFallback && !voices.has(`${voice.sayVoice}\n${voice.locale}`)) {
       const available = ROLE_SPEECH_VOICES.find((choice) => voices.has(`${choice.sayVoice}\n${choice.locale}`))
       if (available) voice = { ...voice, sayVoice: available.sayVoice, voiceName: available.voiceName }
@@ -318,7 +315,12 @@ export class RoleSpeechService {
         `系统未安装角色音色 ${voice.voiceName}，请在「系统设置 → 辅助功能 → 朗读内容 → 系统声线」下载后重试，或改用浏览器朗读`,
       )
     }
+    return voice
+  }
 
+  private async run(voice: RoleSpeechVoice, text: string, allowSystemFallback: boolean, preferMale: boolean): Promise<RoleSpeechResult> {
+    const windows = process.platform === 'win32'
+    if (!windows) voice = await this.macVoice(voice, allowSystemFallback)
     // 每次合成独立临时目录；正文只进文件，argv 中不出现任何用户输入
     const dir = await mkdtemp(join(tmpdir(), 'dafeiyu-role-speech-'))
     try {
@@ -326,15 +328,27 @@ export class RoleSpeechService {
       const outFile = join(dir, 'speech.wav')
       // 文本 ≤500 字（UTF-8 最多约 1.8KB），写入量天然有界
       await writeFile(inputFile, text, 'utf8')
+      let voiceName = voice.voiceName
+      const options = { timeout: this.timeoutMs, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 } as const
       try {
-        await execFileAsync(this.sayBin, [
-          '-v', voice.sayVoice,
-          '-r', String(voice.rateWpm),
-          '-f', inputFile,
-          '-o', outFile,
-          '--data-format=LEI16@22050',
-        ], { timeout: this.timeoutMs, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 })
+        if (windows) {
+          const { args, env } = windowsSpeechCommand(inputFile, outFile, voice.locale, voice.rateWpm, preferMale)
+          const { stdout } = await execFileAsync(WINDOWS_POWERSHELL, args, { ...options, env, encoding: 'utf8', windowsHide: true })
+          voiceName = stdout.trim()
+        } else {
+          await execFileAsync(this.sayBin, [
+            '-v', voice.sayVoice,
+            '-r', String(voice.rateWpm),
+            '-f', inputFile,
+            '-o', outFile,
+            '--data-format=LEI16@22050',
+          ], options)
+        }
       } catch (err) {
+        if (windows && (err as { code?: number }).code === 3) {
+          throw new RoleSpeechError('voice_unavailable',
+            '未安装简体中文系统音色，请在 Windows「设置 → 时间和语言 → 语音」添加中文（简体，中国）语音包，或改用浏览器朗读')
+        }
         if (isTimeout(err)) {
           throw new RoleSpeechError('timeout', `角色语音合成超时（>${Math.round(this.timeoutMs / 1000)}s），请缩短文本后重试`)
         }
@@ -358,7 +372,7 @@ export class RoleSpeechService {
       const dataBytes = wavDataBytes(wav)
       return {
         audioBase64: wav.toString('base64'),
-        voiceName: voice.voiceName,
+        voiceName,
         bytes: wav.length,
         sampleRateHz,
         durationMs: channels > 0 && sampleRateHz > 0
@@ -366,7 +380,7 @@ export class RoleSpeechService {
           : 0,
       }
     } finally {
-      await rm(dir, { recursive: true, force: true }).catch(() => {})
+      await rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {})
     }
   }
 }

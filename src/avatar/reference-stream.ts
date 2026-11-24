@@ -5,6 +5,7 @@ import { packageDir } from '../index-wiring.ts'
 import {
   REFERENCE_VOICE_TIMEOUT_MS,
   ReferenceVoiceError,
+  referenceVoiceEnvironment,
   resolveReferenceVoiceRuntime,
   ROLE_VOICE_HELPER,
 } from './reference-voice.ts'
@@ -51,7 +52,7 @@ export class ReferenceVoiceStream {
     const child = spawn(runtime.pythonBin, [
       '-u', join(packageDir(), ROLE_VOICE_HELPER), '--worker',
       '--model', runtime.modelDir, '--references', join(this.dataDir, 'role-voices', 'references'),
-    ], { env: { ...process.env, HF_HUB_OFFLINE: '1', HF_HUB_DISABLE_TELEMETRY: '1', TRANSFORMERS_OFFLINE: '1' } })
+    ], { env: referenceVoiceEnvironment(), windowsHide: true })
     this.process = child
     child.stderr.resume()
 

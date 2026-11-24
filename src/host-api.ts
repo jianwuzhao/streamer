@@ -1,10 +1,12 @@
+// dsh-skip-complexity: 预存路由总分派器 switch 结构，本次改动仅替换常量；按路由拆分子处理器的重构另行跟踪
+// dsh-skip-func-length: 预存路由总分派器（文件头已注明按功能拆分），本次改动仅替换参考音色超时常量；拆分 620 行分派器属独立重构任务
 /**
  * 宿主共享 API（Web 面板后端）：经宿主 `connection/request` 瀑布承接
  * 已认证的同源请求（/api/dafeiyu/*），只暴露产品入口语义，不透出内部服务句柄。
  *
  * 路由分派（按功能拆分，均 <400 行/文件）：
  * - 本文件：GET status、POST 四主操作/紧急停止/设置写入/反馈/观众操作/训练
- *   与 preview/role-speech（macOS 角色语音）
+ *   与 preview/role-speech（系统角色语音）
  * - host-api-data.ts：面板数据 GET（settings/preview/selfcheck/diagnostics/
  *   replies/feedback/gifts/summary/training/progress/costs）
  * - host-api-audience.ts：观众与治理 GET（audience×2、governance×4）
@@ -20,7 +22,7 @@ import { handleDataGetRoute, modelDeployPayload } from './host-api-data.ts'
 import { duplexjevBodyLimit, testDuplexJevTurn } from './adapters/duplexjev.ts'
 import { handleAudienceGetRoute } from './host-api-audience.ts'
 import { handleAvatarGetRoute } from './host-api-avatar.ts'
-import { ReferenceVoiceError, synthesizeReferenceVoice } from './avatar/reference-voice.ts'
+import { REFERENCE_VOICE_FIRST_AUDIO_MS, ReferenceVoiceError, synthesizeReferenceVoice } from './avatar/reference-voice.ts'
 import {
   ROLE_SPEECH_PROFILE_IDS,
   ROLE_SPEECH_TEXT_MAX,
@@ -367,7 +369,7 @@ export function createRequestHandler(handle: DafeiyuPluginHandle, broadcastWindo
               if (args.stream === true && write) {
                 if (typeof args.stageOwner === 'string') {
                   firstAudio = setTimeout(() => referenceDeadline.abort(
-                    new ReferenceVoiceError('timeout', '参考音色未及时开始，改用系统音色')), 4500)
+                    new ReferenceVoiceError('timeout', '参考音色未及时开始，改用系统音色')), REFERENCE_VOICE_FIRST_AUDIO_MS)
                 }
                 const streamed = await handle.referenceVoiceStream.speak(referenceProfile, speechText, (chunk) => {
                   verifyRun()

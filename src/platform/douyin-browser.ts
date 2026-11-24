@@ -20,8 +20,13 @@ function emptyPollingResponse(body: string): boolean {
 
 async function launchChrome(): Promise<Browser> {
   const { chromium } = await import('playwright-core')
-  return chromium.launch({ channel: 'chrome', headless: true, chromiumSandbox: true,
-    args: ['--mute-audio'], timeout: 8000 })
+  const options = { headless: true, chromiumSandbox: true, args: ['--mute-audio'], timeout: 8000 }
+  try {
+    return await chromium.launch({ ...options, channel: 'chrome' })
+  } catch (error) {
+    if (process.platform !== 'win32') throw error
+    return chromium.launch({ ...options, channel: 'msedge' })
+  }
 }
 
 export class DouyinBrowserFeed {
@@ -75,8 +80,10 @@ export class DouyinBrowserFeed {
         // The live site returns empty interaction responses for HeadlessChrome.
         // Keep the collector hidden while using the installed desktop Chrome identity.
         const major = browser.version().split('.')[0]
+        const platform = process.platform === 'win32' ? 'Windows NT 10.0; Win64; x64' :
+          process.platform === 'darwin' ? 'Macintosh; Intel Mac OS X 10_15_7' : 'X11; Linux x86_64'
         const page = await browser.newPage({ acceptDownloads: false,
-          userAgent: `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
+          userAgent: `Mozilla/5.0 (${platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
         })
         const cdp = await page.context().newCDPSession(page)
         const closed = new Promise<void>((resolve) => {

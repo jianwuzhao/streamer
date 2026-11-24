@@ -13,7 +13,7 @@ Package: `dsh-dafeiyu-evolve` · Version: **0.20.0** · Declared host compatibil
 | Area | Available capabilities |
 | --- | --- |
 | Workbench | Character preview, text/voice trials, live comments and gifts, manual or event-based automatic replies, usage costs |
-| Characters and output | Blue-haired maid, four character profiles and a Xiaxia rigged-avatar prototype; lip sync, blinking, dialogue motion; macOS broadcast window and subtitles |
+| Characters and output | Blue-haired maid, four character profiles and a Xiaxia rigged-avatar prototype; lip sync, blinking, dialogue motion; broadcast window and subtitles on macOS and Windows |
 | Models | Local-first Ollama, model setup, DeepSeek/Hunyuan/custom OpenAI-compatible endpoints, connection tests, key management and quota queries |
 | Live integration | Douyin room browser reader or an authorized relay; authentication and streaming remain in the official streaming client |
 | Learning governance | Unified memory, skills, corrections, audience profiles, gift ledger, training gates, release validation and rollback |
@@ -32,7 +32,7 @@ Use a prebuilt `.tgz` from [GitHub Releases](https://github.com/jianwuzhao/strea
 dsh plugin --profile <profile> add https://github.com/jianwuzhao/streamer/releases/download/v0.20.0/dsh-dafeiyu-evolve-0.20.0.tgz
 ```
 
-For development, use Node.js **≥22.13.0** and pnpm. Building the native macOS output window also requires Xcode Command Line Tools.
+For development, use Node.js **≥22.13.0** and pnpm. The macOS window build requires Xcode Command Line Tools. The Windows WebView2 host build requires the .NET SDK and .NET Framework 4.8 developer pack.
 
 ```bash
 git clone https://github.com/jianwuzhao/streamer.git
@@ -50,7 +50,7 @@ After building, install the local bundle through the host's `plugin_manager inst
 1. Open **Settings → Character and voice** (角色与声音), select a character, try its voice and confirm your rights to use the assets.
 2. In **Models and cloud** (模型与云端), deploy Ollama or enter your cloud endpoint, model and API key. Test the connection before saving. Environment variables take priority over panel settings.
 3. In **Live integration** (直播接入), enter a `https://live.douyin.com/…` room URL and configure the browser reader or relay. Complete account authentication and login in the official client.
-4. Confirm data use and try a local preview first. On macOS, open the output window and capture it in the official streaming client, with one character audio track.
+4. Confirm data use and try a local preview first. On macOS or Windows, capture the output window and one character audio track in the official streaming client. The DSH workspace plays the audio.
 5. Request a broadcast after preflight checks pass. The console stays in an awaiting-confirmation state until platform confirmation. Stop the broadcast when finished; use **Emergency stop** for faults.
 
 The current console labels are Chinese. Detailed operational documentation and environment variables are available in the [Chinese quick start](docs/quick-start.md) and [configuration reference](docs/implementation-status.md#环境变量).
@@ -92,7 +92,7 @@ Sponsorship is voluntary. It does not purchase features, priority handling or co
 ## Support and limitations
 
 - Declared host compatibility is `0.2.2-rc.1`; other versions need verification. DSH may introduce breaking changes.
-- macOS is the current development platform. The native output window requires macOS 13+. Windows/Linux GPU, audio capture and official streaming-client workflows need device testing.
+- The broadcast window requires macOS 13+ or Windows with Chrome or the WebView2 Runtime. On Windows it tries Chrome first and falls back to WebView2 if startup fails. Windows supports local reference voices and the Chinese (Simplified, China) system speech pack. See the [setup and asset sync guide](docs/quick-start.md#在-macos-和-windows-之间同步角色资源). GPU acceleration, audio capture and broadcasting with the official streaming client require target-device testing.
 - Cloud providers may charge fees. Local performance depends on the model and hardware. RTX 4060 Ti 8GB / 32GB RAM is a target configuration with parameters still requiring measurement.
 - Real QLoRA training, long livestream sessions, platform permissions and stream quality need target-device validation. Automated tests do not establish those results.
 - Character assets, voices and models have separate rights. Local characters and weights under `data/` are not included in releases; available fallback visuals are used when assets are missing.
