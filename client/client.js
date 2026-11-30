@@ -323,8 +323,11 @@ function speechTextUnits(text) {
 }
 
 function avatarPcmFeatures(data, sampleRate, time) {
-	if (!data?.length || !Number.isFinite(sampleRate) || sampleRate <= 0 || !Number.isFinite(time) || time < 0 || time >= data.length / sampleRate) return { level: 0, form: 0 };
-	const center = Math.floor(time * sampleRate);
+	return avatarPcmFeaturesAt(data, sampleRate, Math.floor(time * sampleRate));
+}
+
+function avatarPcmFeaturesAt(data, sampleRate, center) {
+	if (!data?.length || !Number.isFinite(sampleRate) || sampleRate <= 0 || !Number.isFinite(center) || center < 0 || center >= data.length) return { level: 0, form: 0 };
 	const radius = Math.ceil(sampleRate * 0.012);
 	const start = Math.max(0, center - radius);
 	const end = Math.min(data.length, center + radius + 1);
@@ -347,6 +350,43 @@ function avatarPcmFeatures(data, sampleRate, time) {
 	const level = (1 - Math.exp(-16 * Math.max(0, rms - 0.006))) * (0.33 + 0.67 * voiced);
 	const form = level > 0.035 ? Math.max(-0.5, Math.min(0.6, (0.8 - lowFraction) * 2)) : 0;
 	return { level, form };
+}
+
+function avatarTimelineFeatures(timeline, time) {
+	const index = timeline.findIndex(({ start, end }) => time >= start && time < end);
+	if (index < 0) return { level: 0, form: 0 };
+	const { data, sampleRate, start } = timeline[index];
+	const center = Math.min(data.length - 1, Math.floor((time - start) * sampleRate + 1e-7));
+	const radius = Math.ceil(sampleRate * .012);
+	if (center >= radius && center + radius < data.length) return avatarPcmFeaturesAt(data, sampleRate, center);
+
+	// Give a vowel the same analysis window across adjacent PCM chunks. A real
+	// scheduling gap or sample-rate change starts a separate window.
+	const samples = new Float32Array(2 * radius + 1);
+	let left = Math.max(0, radius - center);
+	let right = Math.min(samples.length, radius - center + data.length);
+	samples.set(data.subarray(Math.max(0, center - radius), center + radius + 1), left);
+	for (let i = index - 1; left > 0 && i >= 0; i--) {
+		const previous = timeline[i];
+		if (previous.sampleRate !== sampleRate || Math.abs(previous.end - timeline[i + 1].start) >= .5 / sampleRate) break;
+		const count = Math.min(left, previous.data.length);
+		left -= count;
+		samples.set(previous.data.subarray(previous.data.length - count), left);
+	}
+	for (let i = index + 1; right < samples.length && i < timeline.length; i++) {
+		const next = timeline[i];
+		if (next.sampleRate !== sampleRate || Math.abs(next.start - timeline[i - 1].end) >= .5 / sampleRate) break;
+		const count = Math.min(samples.length - right, next.data.length);
+		samples.set(next.data.subarray(0, count), right);
+		right += count;
+	}
+	return avatarPcmFeaturesAt(samples.subarray(left, right), sampleRate, radius - left);
+}
+
+function nextRoleChunkStart(now, next) {
+	if (next === 0) return now + .085;
+	// A queued tail may be closer than the recovery buffer and still playable.
+	return next > now ? next : now + .025;
 }
 
 function avatarPlaybackTime(context, now) {
@@ -2842,7 +2882,7 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 			source.buffer = buffer;
 			source.connect(analyser);
 			const initial = !last;
-			const start = Math.max(next, context.currentTime + (initial ? 0.085 : 0.025));
+			const start = nextRoleChunkStart(context.currentTime, next);
 			next = start + buffer.duration;
 			last = new Promise((resolve) => { source.onended = () => { playing.sources.delete(source); resolve(); }; });
 			appendRoleChunk(playing, start, buffer);
@@ -2930,15 +2970,15 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 		};
 		const sample = useCallback(() => {
 			const playing = active.current;
+			if (playing?.audio && !playing.audio.paused) return playing.sampleWav(playing.audio.currentTime);
 			const now = performance.now();
 			if (playing?.context) {
 				const time = avatarPlaybackTime(playing.context, now);
 				if (time === null) return { level: 0, form: 0 };
 				while (playing.timeline.length && playing.timeline[0].end < time - 0.5) playing.timeline.shift();
-				const chunk = playing.timeline.find((item) => time >= item.start && time < item.end);
-				if (chunk) return avatarPcmFeatures(chunk.data, chunk.sampleRate, time - chunk.start);
+				return avatarTimelineFeatures(playing.timeline, time);
 			}
-			return playing?.audio && !playing.audio.paused ? playing.sampleWav(playing.audio.currentTime) : { level: 0, form: 0 };
+			return { level: 0, form: 0 };
 		}, []);
 		const level = useCallback(() => sample().level, [sample]);
 		level.sample = sample;

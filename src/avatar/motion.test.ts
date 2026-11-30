@@ -6,8 +6,9 @@ import { chooseReplyGesture, readReplyGestureCue, REPLY_GESTURE_MS } from './rep
 
 // Execute the shipped, single-file host client; no second copy of the motion implementation.
 const client = readFileSync(new URL('../../client/client.js', import.meta.url), 'utf8')
-const { createAvatarMotion, avatarPcmFeatures, avatarPlaybackTime, avatarReplyEmotion, createReplyExpression } = runInNewContext(
-  client + '\n;({ createAvatarMotion, avatarPcmFeatures, avatarPlaybackTime, avatarReplyEmotion, createReplyExpression })',
+const { createAvatarMotion, avatarPcmFeatures, avatarPcmFeaturesAt, avatarTimelineFeatures, nextRoleChunkStart,
+  avatarPlaybackTime, avatarReplyEmotion, createReplyExpression } = runInNewContext(
+  client + '\n;({ createAvatarMotion, avatarPcmFeatures, avatarPcmFeaturesAt, avatarTimelineFeatures, nextRoleChunkStart, avatarPlaybackTime, avatarReplyEmotion, createReplyExpression })',
   { window: { __ModuleLoader__: { load() {} } } },
 )
 
@@ -34,6 +35,37 @@ test('同音量的气声和擦音开口更小，重音的开口仍有大小变�
     assert.ok(strong.level > vowel.level && strong.level < .98)
     assert.ok(vowel.form < 0 && hiss.form > 0)
   }
+})
+
+test('连续语音拆成不同长度的 PCM 块时，接缝的口型与整段 WAV 一致', () => {
+  const sampleRate = 24000
+  const data = Float32Array.from({ length: 2400 }, (_, i) =>
+    Math.sin(i * Math.PI * 2 * (i < 1210 ? 180 : 1400) / sampleRate) * (i < 1150 ? .09 : .28))
+  const offset = 37
+  const timeline = [0, 1180, 1210, 1240, 2400].slice(1).map((end, i) => {
+    const start = [0, 1180, 1210, 1240][i]!
+    return { start: offset + start / sampleRate, end: offset + end / sampleRate, data: data.subarray(start, end), sampleRate }
+  })
+  for (let center = 920; center <= 1500; center += 4) {
+    const expected = avatarPcmFeaturesAt(data, sampleRate, center)
+    const actual = avatarTimelineFeatures(timeline, offset + center / sampleRate)
+    assert.deepEqual(actual, expected)
+  }
+})
+
+test('真欠载保持静音，不借用尚未播放的块；准时送达的块不插入额外停顿', () => {
+  const sampleRate = 24000
+  const data = Float32Array.from({ length: 2400 }, (_, i) => Math.sin(i / 13) * .2)
+  const timeline = [
+    { start: 0, end: .1, data: new Float32Array(data.length), sampleRate },
+    { start: .126, end: .226, data, sampleRate },
+  ]
+  assert.equal(avatarTimelineFeatures(timeline, .099).level, 0)
+  assert.equal(avatarTimelineFeatures(timeline, .115).level, 0)
+  assert.ok(avatarTimelineFeatures(timeline, .128).level > .5)
+  assert.equal(nextRoleChunkStart(1, 0), 1.085)
+  assert.equal(nextRoleChunkStart(1, 1.009), 1.009)
+  assert.equal(nextRoleChunkStart(1, .998), 1.025)
 })
 
 test('优先输出设备时钟，时钟缺失或设备切换使用显式延迟回退，暂停时不驱动', () => {
