@@ -98,7 +98,7 @@ test('播出字幕口型绑定工作台与角色，紧急停止和失联切换�
     const cookie = bootstrap.headers.get('set-cookie')!.split(';')[0]!
     await bootstrap.text()
     const frame = async () => (await fetch(f.address().origin + '/frame', { headers: { cookie } })).json() as Promise<{
-      safe: boolean; speaking: boolean; subtitle: string; level: number; profileId: string
+      safe: boolean; speaking: boolean; subtitle: string; level: number; profileId: string; gesture?: unknown
     }>
     assert.equal((await frame()).safe, true)
     const input = { profileId: 'dsh-pet', speaking: true, subtitle: '这是独立播出字幕', level: 2 }
@@ -106,6 +106,11 @@ test('播出字幕口型绑定工作台与角色，紧急停止和失联切换�
     assert.equal(f.push(OWNER, input), true)
     await assert.rejects(f.output.open(OTHER_OWNER), /另一个工作台/)
     assert.deepEqual(Object.fromEntries(Object.entries(await frame()).filter(([key]) => !['sampledAt', 'sentAt', 'form', 'listening', 'version'].includes(key))), { safe: false, speaking: true, subtitle: input.subtitle, level: 1, profileId: 'dsh-pet' })
+    const gesture = { action: 'thanks', at: Date.now() }
+    assert.equal(f.push(OWNER, { profileId: 'dsh-pet', gesture }), true)
+    assert.deepEqual((await frame()).gesture, gesture)
+    assert.equal(f.push(OWNER, { ...input, gesture }), true)
+    assert.equal((await frame()).gesture, undefined)
     f.handle.settings.savePersona({ profileId: 'xiaxia', usageRightConfirmed: true })
     assert.equal((await frame()).safe, true)
     f.push(OWNER, { ...input, profileId: 'xiaxia' })

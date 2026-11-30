@@ -1084,8 +1084,12 @@ test('主播互动使用渠道对应的上下文，停播后丢弃旧房间、�
     assert.equal(silent.answer.tokensTotal, 18)
     assert.equal(silent.playback, 'pending')
     assert.equal((await state()).stageReady, false)
+    const held = (await post('interaction/stage', { owner: ownerA, holdNext: true })).payload
+    assert.equal(held.owner, true)
+    assert.equal(held.reply, null)
     const resumed = (await post('interaction/stage', { owner: ownerA })).payload.reply
     assert.equal(resumed.key, silent.answer.playbackKey)
+    assert.equal(resumed.replyGesture, 'greet')
     await post('interaction/stage', { owner: ownerA, completedKey: resumed.key, completedOk: true })
 
     for (const count of [1, 3, 2]) {

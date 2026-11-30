@@ -109,6 +109,9 @@ export function createRequestHandler(handle: DafeiyuPluginHandle, broadcastWindo
       }
 
       if (method === 'GET') {
+        if (path === 'talklikeyou/frame' && session.current !== 'safe_scene') {
+          return handle.talkLikeYou.serveFrame(handle.settings.getPersonaProfile().id, query, res)
+        }
         if (path === 'interaction') {
           res.setHeader('cache-control', 'no-store')
           return json(res, 200, { ok: true, ...conversation.snapshot(), danmaku: interactionStatus(), source: interactionSource() })
@@ -121,7 +124,7 @@ export function createRequestHandler(handle: DafeiyuPluginHandle, broadcastWindo
       if (method === 'POST') {
         // 预览输入类端点共用 8192 字节请求体上限（chat 文本 + role-speech 的 profileId/文本）
         const boundedPreviewInput = path === 'preview/chat' || path.startsWith('preview/role-speech') ||
-          path.startsWith('interaction/') || path.startsWith('broadcast-window/')
+          path.startsWith('interaction/') || path.startsWith('broadcast-window/') || path.startsWith('talklikeyou/')
         const bodyLimit = path === 'model/duplexjev/turn' ? duplexjevBodyLimit
           : path.startsWith('settings/import') ? 131072 : boundedPreviewInput ? 8192 : Infinity
         const body = await readBody(req, bodyLimit)
@@ -137,6 +140,10 @@ export function createRequestHandler(handle: DafeiyuPluginHandle, broadcastWindo
         }
         const args = parsed as Record<string, unknown>
         switch (path) {
+          case 'talklikeyou/stop': {
+            if (typeof args.id === 'string') handle.talkLikeYou.stop(args.id)
+            return json(res, 200, { ok: true })
+          }
           case 'settings/import/validate':
           case 'settings/import': {
             if (!['unconfigured', 'stopped', 'ended', 'recoverable_fault'].includes(session.current)) {
@@ -216,6 +223,7 @@ export function createRequestHandler(handle: DafeiyuPluginHandle, broadcastWindo
           }
           case 'live/stop': {
             handle.referenceVoiceStream.cancel()
+            handle.talkLikeYou.stop()
             const status = await handle.live.session.stop()
             stopInteraction()
             conversation.reset()
@@ -225,6 +233,7 @@ export function createRequestHandler(handle: DafeiyuPluginHandle, broadcastWindo
           }
           case 'live/emergency-stop': {
             handle.referenceVoiceStream.cancel()
+            handle.talkLikeYou.stop()
             const status = handle.live.session.emergencyStop()
             stopInteraction()
             conversation.reset()
@@ -252,7 +261,10 @@ export function createRequestHandler(handle: DafeiyuPluginHandle, broadcastWindo
           case 'preview/stop': {
             const wasPreview = session.current === 'local_preview'
             const status = handle.live.session.exitPreview()
-            if (wasPreview && status === 'stopped') broadcastWindow?.interrupt()
+            if (wasPreview && status === 'stopped') {
+              handle.talkLikeYou.stop()
+              broadcastWindow?.interrupt()
+            }
             conversation.snapshot()
             return json(res, 200, { ok: true, status: buildStatus(handle), result: { status } })
           }
@@ -275,7 +287,7 @@ export function createRequestHandler(handle: DafeiyuPluginHandle, broadcastWindo
               { key: args.completedKey, ok: args.completedOk } : undefined
             const playingKey = typeof args.playingKey === 'string' ? args.playingKey : undefined
             return json(res, 200, { ok: true, ...conversation.stagePoll(owner, completion, playingKey,
-              typeof args.profileId === 'string' ? args.profileId : undefined) })
+              typeof args.profileId === 'string' ? args.profileId : undefined, args.holdNext === true) })
           }
           case 'interaction/replay': {
             if (typeof args.id !== 'string') return json(res, 400, { ok: false, error: '请选择一条回复' })
@@ -357,6 +369,10 @@ export function createRequestHandler(handle: DafeiyuPluginHandle, broadcastWindo
             const controller = new AbortController()
             const disconnect = () => controller.abort()
             const referenceDeadline = new AbortController()
+            const canRenderPortrait = () => session.current !== 'safe_scene'
+            const renderPortrait = args.portrait === true && canRenderPortrait() &&
+              handle.talkLikeYou.canStart(profileId)
+            let portrait: Awaited<ReturnType<typeof handle.talkLikeYou.prepare>>
             let firstAudio: ReturnType<typeof setTimeout> | undefined
             const useSystemVoice = (error: unknown) => {
               if (!controller.signal.aborted && !streaming && error instanceof ReferenceVoiceError) return null
@@ -366,7 +382,7 @@ export function createRequestHandler(handle: DafeiyuPluginHandle, broadcastWindo
               const write = res.write?.bind(res)
               res.once?.('close', disconnect)
               let reference: Buffer | null = null
-              if (args.stream === true && write) {
+              if (args.stream === true && write && !renderPortrait) {
                 if (typeof args.stageOwner === 'string') {
                   firstAudio = setTimeout(() => referenceDeadline.abort(
                     new ReferenceVoiceError('timeout', '参考音色未及时开始，改用系统音色')), REFERENCE_VOICE_FIRST_AUDIO_MS)
@@ -388,13 +404,16 @@ export function createRequestHandler(handle: DafeiyuPluginHandle, broadcastWindo
                   verifyRun()
                   return void res.end(JSON.stringify({ type: 'end' }) + '\n')
                 }
+              } else if (renderPortrait) {
+                reference = await handle.referenceVoiceStream.synthesizeWav(referenceProfile, speechText, controller.signal).catch(useSystemVoice)
               } else {
                 reference = await synthesizeReferenceVoice(handle.dataDir, referenceProfile, speechText).catch(useSystemVoice)
               }
               if (controller.signal.aborted) return
               verifyRun()
               const storedVoice = handle.settings.getPersona().voiceId
-              const speech = reference === null ? await roleSpeechService.synthesize(profileId, speechText, storedVoice, typeof args.stageOwner === 'string') : {
+              const speech = reference === null ? await roleSpeechService.synthesize(profileId, speechText, storedVoice,
+                renderPortrait || typeof args.stageOwner === 'string') : {
                 audioBase64: reference.toString('base64'),
                 voiceName: currentProfile.name,
               }
@@ -405,8 +424,21 @@ export function createRequestHandler(handle: DafeiyuPluginHandle, broadcastWindo
               if (handle.settings.getPersonaProfile().id !== profileId) {
                 return json(res, 409, { ok: false, error: '角色已切换，请重新生成' })
               }
-              return json(res, 200, { ok: true, result: { audioBase64: speech.audioBase64, voiceName: speech.voiceName, source } })
+              if (renderPortrait) {
+                portrait = await handle.talkLikeYou.prepare(profileId,
+                  reference ?? Buffer.from(speech.audioBase64, 'base64'), controller.signal)
+                if (controller.signal.aborted || !canRenderPortrait() ||
+                    handle.settings.getPersonaProfile().id !== profileId) {
+                  if (portrait) handle.talkLikeYou.stop(portrait.id)
+                  if (controller.signal.aborted) return
+                  throw new ConversationError(409, '播出已中断，请重新生成')
+                }
+                verifyRun()
+              }
+              return json(res, 200, { ok: true, result: { audioBase64: speech.audioBase64, voiceName: speech.voiceName, source,
+                ...(renderPortrait ? { portrait: portrait ?? null } : {}) } })
             } catch (err) {
+              if (portrait) handle.talkLikeYou.stop(portrait.id)
               if (controller.signal.aborted) return
               if (streaming) {
                 const error = err instanceof ReferenceVoiceError ? err.message : '角色语音播放中断'
@@ -589,6 +621,7 @@ export function createRequestHandler(handle: DafeiyuPluginHandle, broadcastWindo
               if (section === 'persona') {
                 if (previousProfile !== handle.settings.getPersonaProfile().id) {
                   handle.referenceVoiceStream.cancel()
+                  handle.talkLikeYou.stop()
                   broadcastWindow?.interrupt()
                 }
                 conversation.snapshot()

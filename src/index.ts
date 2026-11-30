@@ -66,6 +66,7 @@ import {
   sqliteCostTracker,
 } from './index-wiring.ts'
 import type { LearningRuntime } from './types.ts'
+import { TalkLikeYou } from './avatar/talklikeyou.ts'
 
 export interface DafeiyuPluginContext {
   configPath?: string
@@ -89,6 +90,7 @@ export interface DafeiyuPluginHandle {
   readonly db: DB
   /** Live2D 桌宠资产（vendor 运行时 + 本地模型包；host-api/avatar 下发） */
   readonly avatar: AvatarAssetStore
+  readonly talkLikeYou: TalkLikeYou
   readonly referenceVoiceStream: ReferenceVoiceStream
   /** 一键部署本地模型（Ollama 安装/拉取/验证；host-api model/deploy） */
   readonly modelDeploy: LocalModelDeployer
@@ -166,6 +168,7 @@ export function createPlugin(ctx: DafeiyuPluginContext = {}): DafeiyuPluginHandl
   if (recovered > 0) log(ctx, `启动恢复：${recovered} 个未完成写入操作转入对账（reconcile_required）`)
 
   const referenceVoiceStream = new ReferenceVoiceStream(dataDir)
+  const talkLikeYou = new TalkLikeYou()
 
   // 2.5 操作员设置（§24.1 向导输入的持久化）。
   // 云端实时视图（0.15.1）：面板保存的 provider/model/预算/API Key 即时生效（无需重载插件）——
@@ -423,6 +426,7 @@ export function createPlugin(ctx: DafeiyuPluginContext = {}): DafeiyuPluginHandl
     configPath,
     db,
     avatar,
+    talkLikeYou,
     referenceVoiceStream,
     modelDeploy,
     cloudUsage,
@@ -482,6 +486,7 @@ export function createPlugin(ctx: DafeiyuPluginContext = {}): DafeiyuPluginHandl
       conversation.reset()
       modelDeploy.dispose()
       referenceVoiceStream.dispose()
+      talkLikeYou.stop()
       arbiter.stop()
       db.close()
     },

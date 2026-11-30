@@ -185,6 +185,7 @@ export async function handleDataGetRoute(
           name: profile.name,
           enName: profile.enName,
           profileId: profile.id,
+          ...(handle.talkLikeYou.enabled(profile.id) ? { talkLikeYou: true } : {}),
           source: profile.source,
           tagline: profile.tagline,
           bio: profile.bio,

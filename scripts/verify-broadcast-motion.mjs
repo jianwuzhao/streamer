@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import { createPlugin } from '../src/index.ts';
+import { roleSpeechService } from '../src/avatar/role-speech.ts';
 import { BroadcastWindow } from '../src/live/broadcast-window.ts';
 import { createRequestHandler } from '../src/host-api.ts';
 
@@ -40,8 +41,7 @@ async function expectRig(page, stage, profileId = 'xiaxia') {
   assert.equal(await page.locator(`${stage} video`).count(), 0, 'A live rig must own the picture through both idle and speech');
 }
 
-function recordedSpeech() {
-  const wav = readFileSync(join(repo, 'data/role-voices/references/xiaxia.wav'));
+function recordedSpeech(wav = readFileSync(join(repo, 'data/role-voices/references/xiaxia.wav'))) {
   let rate, pcm;
   for (let offset = 12; offset + 8 <= wav.length;) {
     const tag = wav.toString('ascii', offset, offset + 4);
@@ -234,7 +234,10 @@ try {
   let releaseVoice;
   const voiceReady = new Promise((resolve) => { releaseVoice = resolve; });
   const speechFixture = recordedSpeech();
+  let trialText;
   await workbench.route('**/api/dafeiyu/preview/role-speech', async (route) => {
+    const { text } = route.request().postDataJSON();
+    if (text.startsWith('大家好，我是')) trialText = text;
     await voiceReady;
     await route.fulfill({ contentType: 'application/x-ndjson', body: speechFixture });
   });
@@ -317,6 +320,16 @@ try {
   assert.deepEqual(oldFrame, { ok: true, open: true, accepted: false, playbackVersion: interruptVersion });
   assert.equal(await realOutput.getByText('迟到的帧').count(), 0);
 
+  await enableAudio.click();
+  const closing = realOutput.waitForFunction(async () => {
+    const frame = await (await fetch('/frame')).json();
+    return frame.gesture?.action === 'greet' && !frame.speaking && !frame.safe;
+  }, null, { polling: 50 });
+  await workbench.getByRole('button', { name: '试播一句', exact: true }).click();
+  await realOutput.locator('.dfy-broadcast-caption').waitFor();
+  await closing;
+  await workbench.getByRole('button', { name: '暂停播出声音' }).click();
+
   await workbench.getByRole('button', { name: '工作台', exact: true }).click();
   await workbench.getByRole('button', { name: '设置', exact: true }).click();
   await workbench.getByLabel('默认形象', { exact: true }).selectOption('rigged');
@@ -334,8 +347,17 @@ try {
   await workbench.getByRole('button', { name: '直播画面', exact: true }).click();
   await workbench.locator(xiaxia3d).waitFor();
   await workbench.getByRole('button', { name: '启用播出声音', exact: true }).click();
-  if (process.argv.includes('--rigged-demo')) {
-    await realOutput.evaluate((selector) => {
+  const riggedDemo = process.argv.includes('--rigged-demo');
+  let captureStartedAt, firstAudio;
+  if (riggedDemo) {
+    assert.ok(trialText);
+    const speech = await roleSpeechService.synthesize('xiaxia-3d', trialText, undefined, true);
+    const wav = Buffer.from(speech.audioBase64, 'base64');
+    writeFileSync(join(artifacts, 'xiaxia-3d-voice.wav'), wav);
+    const chunks = recordedSpeech(wav);
+    await workbench.route('**/api/dafeiyu/preview/role-speech', (route) =>
+      route.fulfill({ contentType: 'application/x-ndjson', body: chunks }));
+    captureStartedAt = await realOutput.evaluate(({ selector, duration }) => {
       const stream = document.querySelector(selector).captureStream(30);
       const recorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp8', videoBitsPerSecond: 8_000_000 });
       const chunks = [];
@@ -351,14 +373,25 @@ try {
         };
       });
       recorder.start();
-      setTimeout(() => recorder.stop(), 8100);
-    }, xiaxia3d);
+      setTimeout(() => recorder.stop(), duration + 3200);
+      return Date.now();
+    }, { selector: xiaxia3d, duration: speech.durationMs });
+    firstAudio = workbench.waitForRequest((request) =>
+      request.url().endsWith('/broadcast-window/frame') && request.postDataJSON().speaking);
   }
   await workbench.getByRole('button', { name: '试播一句', exact: true }).click();
   await realOutput.locator('.dfy-broadcast-caption').getByText(/我是夏夏/).waitFor();
   await realOutput.waitForTimeout(645);
   const speaking = await xiaxia3dCanvas.screenshot({ path: join(artifacts, 'xiaxia-3d-speaking.png'), style: artworkOnly });
-  if (process.argv.includes('--rigged-demo')) {
+  let question;
+  if (riggedDemo) {
+    const firstFrame = (await firstAudio).postDataJSON();
+    writeFileSync(join(artifacts, 'xiaxia-3d-audio-offset-ms.txt'), String(firstFrame.sampledAt - captureStartedAt));
+    await realOutput.waitForFunction(async () => {
+      const frame = await (await fetch('/frame')).json();
+      return frame.speaking && frame.captionProgress >= .80;
+    }, null, { polling: 45 });
+    question = await xiaxia3dCanvas.screenshot({ path: join(artifacts, 'xiaxia-3d-question.png'), style: artworkOnly });
     await realOutput.locator('.dfy-broadcast-caption').waitFor({ state: 'detached' });
     writeFileSync(join(artifacts, 'xiaxia-3d-demo.webm'), Buffer.from(await realOutput.evaluate(() => window.__xiaxia3dDemo), 'base64'));
   } else {
@@ -366,7 +399,7 @@ try {
   }
   await realOutput.waitForTimeout(780);
   const settled = await xiaxia3dCanvas.screenshot({ path: join(artifacts, 'xiaxia-3d-settled.png'), style: artworkOnly });
-  const differences = await realOutput.evaluate(async ({ idle, speaking, settled, portrait }) => {
+  const differences = await realOutput.evaluate(async ({ idle, speaking, settled, portrait, question }) => {
     const pixels = async (base64) => {
       const bytes = Uint8Array.from(atob(base64), (value) => value.charCodeAt(0));
       // The captured PNG is untagged while the original carries video color
@@ -425,10 +458,12 @@ try {
       bodyReference: compare(reference, 0, .48, 1, 1).mean,
       handReference: compare(reference, 0, .89, .16, 1).mean,
       mouth: compare(second, .46, .385, .59, .44, 10).changed,
+      ...(question ? { questionBrow: compare(await pixels(question), .40, .286, .66, .308, 4).changed } : {}),
     };
   }, {
     idle: idle.toString('base64'), speaking: speaking.toString('base64'), settled: settled.toString('base64'),
     portrait: readFileSync(join(repo, 'data/models/eciyuan-xiaxia/portrait-frame.png')).toString('base64'),
+    question: question?.toString('base64'),
   });
   assert.equal(differences.background, 0, 'Room pixels must stay fixed during speech');
   assert.equal(differences.chair, 0, 'The chair must stay fixed during speech');
@@ -438,8 +473,12 @@ try {
   assert.ok(differences.bodyReference < 2, `Body must match the source image (${differences.bodyReference})`);
   assert.ok(differences.handReference < 2, `Visible hand must match the source image (${differences.handReference})`);
   assert.ok(differences.mouth > 25, 'Speech must still animate the lips in the actual render');
+  if (riggedDemo) assert.ok(differences.questionBrow > 30, 'The rendered question must change the brow region');
+  await workbench.getByRole('button', { name: '设置', exact: true }).click();
+  await workbench.getByLabel('默认形象', { exact: true }).selectOption('standard');
+  await workbench.getByRole('button', { name: '保存角色设置' }).click();
+  await workbench.getByText('已保存', { exact: true }).waitFor();
   await workbench.getByRole('button', { name: '工作台', exact: true }).click();
-  await workbench.getByRole('combobox', { name: '预览角色' }).selectOption('xiaxia');
   await expectRig(workbench, previewArt);
   await expectRig(realOutput, broadcastArt);
   await workbench.close();

@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { packageDir } from '../index-wiring.ts'
 import {
+  REFERENCE_VOICE_MAX_OUTPUT_BYTES,
   REFERENCE_VOICE_TIMEOUT_MS,
   ReferenceVoiceError,
   referenceVoiceEnvironment,
@@ -155,6 +156,38 @@ export class ReferenceVoiceStream {
 
   cancel(): void {
     if (this.job) this.dispose()
+  }
+
+  async synthesizeWav(profileId: string, text: string, signal: AbortSignal): Promise<Buffer | null> {
+    const chunks: Buffer[] = []
+    let sampleRate = 0
+    let size = 0
+    const generated = await this.speak(profileId, text, (chunk) => {
+      const pcm = Buffer.from(chunk.pcm, 'base64')
+      if (!sampleRate) sampleRate = chunk.sampleRate
+      size += pcm.length
+      if (!Number.isInteger(sampleRate) || sampleRate < 8000 || sampleRate > 192000 ||
+          chunk.sampleRate !== sampleRate || pcm.length % 2 !== 0 || size > REFERENCE_VOICE_MAX_OUTPUT_BYTES - 44) {
+        throw new ReferenceVoiceError('synthesis_failed', '本地语音格式不一致或过长')
+      }
+      chunks.push(pcm)
+    }, signal)
+    if (!generated || !size) return null
+    // TalkLikeYou consumes the exact mono PCM played by the workbench.
+    const header = Buffer.alloc(44)
+    header.write('RIFF', 0)
+    header.writeUInt32LE(36 + size, 4)
+    header.write('WAVEfmt ', 8)
+    header.writeUInt32LE(16, 16)
+    header.writeUInt16LE(1, 20)
+    header.writeUInt16LE(1, 22)
+    header.writeUInt32LE(sampleRate, 24)
+    header.writeUInt32LE(sampleRate * 2, 28)
+    header.writeUInt16LE(2, 32)
+    header.writeUInt16LE(16, 34)
+    header.write('data', 36)
+    header.writeUInt32LE(size, 40)
+    return Buffer.concat([header, ...chunks], 44 + size)
   }
 
   dispose(error: unknown = new ReferenceVoiceError('synthesis_failed', '本地语音已停止')): void {

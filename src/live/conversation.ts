@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { chooseReplyGesture, type ReplyGesture } from '../avatar/reply-gesture.ts'
 import type { LiveSession } from './session.ts'
 import type { SettingsStore } from '../settings/store.ts'
 import type { RequestRouter, RouteContext } from '../routing/router.ts'
@@ -46,6 +47,7 @@ interface Turn {
   status: TurnStatus
   draft?: string
   answer?: AnswerReceipt
+  replyGesture?: ReplyGesture
   memoryUsed?: number
 }
 
@@ -306,7 +308,7 @@ export class HostConversation {
     return true
   }
 
-  stagePoll(owner: string, completed?: { key: string; ok: boolean }, playingKey?: string, profileId?: string) {
+  stagePoll(owner: string, completed?: { key: string; ok: boolean }, playingKey?: string, profileId?: string, holdNext = false) {
     const run = this.current()
     if (run?.mode !== 'live') return { runId: null, owner: false, activeKey: null, reply: null }
     if (profileId !== undefined && profileId !== run.profile.id) {
@@ -322,7 +324,7 @@ export class HostConversation {
       delete stage.active
     }
     this.trimPlayback(run)
-    const next = !stage.active ? run.entries.find(({ turn }) => turn.playback === 'pending')?.turn : undefined
+    const next = !stage.active && !holdNext ? run.entries.find(({ turn }) => turn.playback === 'pending')?.turn : undefined
     if (next?.answer) {
       next.playback = 'playing'
       stage.active = next
@@ -330,7 +332,8 @@ export class HostConversation {
     this.scheduleAutomatic(run)
     const answer = stage.active?.answer
     return { runId: run.id, owner: true, activeKey: answer?.playbackKey ?? null, reply: answer && answer.playbackKey !== playingKey ?
-      { key: answer.playbackKey, text: answer.text, profileId: run.profile.id } : null }
+      { key: answer.playbackKey, text: answer.text, profileId: run.profile.id,
+        replyGesture: stage.active?.replyGesture } : null }
   }
 
   stageRelease(owner: string): void {
@@ -532,6 +535,8 @@ export class HostConversation {
           const result = await this.generate(run, entry)
           if (run.controller.signal.aborted || this.current() !== run) break
           turn.answer = result.answer
+          const gesture = chooseReplyGesture(turn.kind, result.answer.replyKind, result.answer.text.slice(0, MESSAGE_LIMIT))
+          if (gesture) turn.replyGesture = gesture
           turn.memoryUsed = result.memoryUsed
           turn.status = 'answered'
           if (run.mode === 'live' && turn.kind === 'comment' &&

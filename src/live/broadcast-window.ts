@@ -4,6 +4,8 @@ import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { join } from 'node:path'
+import { readReplyGestureCue, type ReplyGestureCue } from '../avatar/reply-gesture.ts'
+import { readTalkPlayback } from '../avatar/talklikeyou.ts'
 import { handleAvatarGetRoute } from '../host-api-avatar.ts'
 import { handleDataGetRoute } from '../host-api-data.ts'
 import { json } from '../host-api-shared.ts'
@@ -30,8 +32,9 @@ interface WindowSession {
   abort: AbortController
   focus?: () => Promise<void>
   child?: ChildProcessWithoutNullStreams
-  frame?: { receivedAt: number; profileId: string; speaking: boolean; subtitle: string; captionProgress: number | undefined; level: number; safe: boolean; form: number; sampledAt: number; listening: boolean; version: number }
+  frame?: { receivedAt: number; profileId: string; speaking: boolean; subtitle: string; captionProgress: number | undefined; level: number; safe: boolean; form: number; sampledAt: number; listening: boolean; version: number; gesture: ReplyGestureCue | undefined }
   /** 本次播放版本：切角色/打断/紧急停止时递增，旧版本帧一律拒收 */
+  talk?: ReturnType<typeof readTalkPlayback>
   playbackVersion: number
   /** 版本号变更依据：上次生效的角色与安全态（用于自动递增） */
   versionKey: string
@@ -104,6 +107,7 @@ export class BroadcastWindow {
     if (typeof sampledAt !== 'number' || !Number.isFinite(sampledAt) || sampledAt > now ||
         now - sampledAt >= FRAME_TIMEOUT_MS || (session.frame && sampledAt < session.frame.sampledAt)) return false
     const level = typeof input.level === 'number' && Number.isFinite(input.level) ? input.level : 0
+    session.talk = input.speaking === true ? readTalkPlayback(input.talk) : undefined
     session.frame = {
       receivedAt: now,
       profileId,
@@ -117,6 +121,7 @@ export class BroadcastWindow {
       sampledAt,
       listening: input.listening === true,
       version: session.playbackVersion,
+      gesture: input.speaking === true ? undefined : readReplyGestureCue(input.gesture, sampledAt),
     }
     for (const viewer of session.viewers) this.pushFrame(session, viewer)
     return true
@@ -140,6 +145,7 @@ export class BroadcastWindow {
     session.playbackVersion += 1
     session.versionKey = this.stageKey()
     delete session.frame
+    delete session.talk
     for (const viewer of session.viewers) this.pushFrame(session, viewer)
     return session.playbackVersion
   }
@@ -155,6 +161,7 @@ export class BroadcastWindow {
     session.versionKey = key
     session.playbackVersion += 1
     delete session.frame
+    delete session.talk
   }
 
   close(owner: string): void {
@@ -235,7 +242,9 @@ export class BroadcastWindow {
     const current = fresh && Date.now() - fresh.sampledAt < SPEECH_SAMPLE_TIMEOUT_MS
     const speech = !safe && current && fresh.speaking ?
       { speaking: true, subtitle: fresh.subtitle, captionProgress: fresh.captionProgress, level: fresh.level, form: fresh.form } : EMPTY_SPEECH
-    return { ...speech, safe, profileId, listening: !safe && !speech.speaking && !!fresh && (fresh.listening || fresh.speaking),
+    return { ...speech, safe, profileId, talk: speech.speaking ? session.talk : undefined,
+      listening: !safe && !speech.speaking && !!fresh && (fresh.listening || fresh.speaking),
+      gesture: !safe && current ? readReplyGestureCue(fresh.gesture, Date.now()) : undefined,
       sampledAt: fresh?.sampledAt ?? 0, sentAt: Date.now(), version: session.playbackVersion }
   }
 
@@ -278,6 +287,11 @@ export class BroadcastWindow {
     if (url.pathname === '/frame') {
       json(res, 200, this.frame(session))
       return
+    }
+    if (url.pathname === '/api/dafeiyu/talklikeyou/frame') {
+      const frame = this.frame(session)
+      if (!frame.talk) return json(res, 404, { ok: false })
+      return this.handle.talkLikeYou.serveFrame(frame.profileId, url.searchParams, res, frame.talk)
     }
     if (url.pathname === '/frames') {
       // No queued frames: disconnect a slow reader instead of accumulating obsolete speech.

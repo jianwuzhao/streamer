@@ -23,17 +23,33 @@ function placeReferencePortrait(scene, portrait) {
   scene.add(plane)
 }
 
-function configureMouth(material) {
+function configureFace(material) {
   const speech = { value: new THREE.Vector4() }
+  const eyes = { value: new THREE.Vector4() }
   material.onBeforeCompile = (shader) => {
     shader.uniforms.speech = speech
+    shader.uniforms.eyes = eyes
     shader.fragmentShader = shader.fragmentShader
-      .replace('#include <map_pars_fragment>', '#include <map_pars_fragment>\nuniform vec4 speech;')
+      .replace('#include <map_pars_fragment>', /* glsl */ `
+        #include <map_pars_fragment>
+        uniform vec4 speech;
+        uniform vec4 eyes;
+        float facePatch(vec2 pixel, vec2 center, vec2 radii) {
+          return 1.0 - smoothstep(0.20, 1.0, length((pixel - center) / radii));
+        }
+      `)
       .replace('#include <map_fragment>', /* glsl */ `
         #ifdef USE_MAP
           vec2 imageSize = vec2(${PORTRAIT_WIDTH}.0, ${PORTRAIT_HEIGHT}.0);
           vec2 pixel = vMapUv * imageSize;
           vec2 source = pixel;
+          // Sample only the photographed face. Keep the headset and room fixed.
+          float brows = eyes.x * facePatch(pixel, vec2(351.0, 322.0), vec2(33.0, 19.0))
+                       + eyes.y * facePatch(pixel, vec2(441.0, 322.0), vec2(33.0, 19.0));
+          float gaze = facePatch(pixel, vec2(351.0, 347.0), vec2(19.0, 12.0))
+                     + facePatch(pixel, vec2(441.0, 347.0), vec2(19.0, 12.0));
+          source.y += brows * 7.0;
+          source -= eyes.zw * gaze * vec2(7.0, 5.0);
           float mouthAlpha = 0.0;
           vec3 inside = vec3(0.0);
           if (abs(pixel.x - 398.0) < 58.0 && abs(pixel.y - 436.0) < 47.0) {
@@ -82,7 +98,7 @@ function configureMouth(material) {
         #endif
       `)
   }
-  return speech.value
+  return { speech: speech.value, eyes: eyes.value }
 }
 
 function disposeScene(scene) {
@@ -130,7 +146,7 @@ async function mount(host, modelUrl, signal, onContextLost) {
     face.material.toneMapped = false
     face.material.needsUpdate = true
     face.renderOrder = 3
-    const speech = configureMouth(face.material)
+    const { speech, eyes } = configureFace(face.material)
 
     placeReferencePortrait(scene, portrait)
     scene.attach(face)
@@ -166,10 +182,11 @@ async function mount(host, modelUrl, signal, onContextLost) {
     return {
       render({ pose }) {
         const features = face.morphTargetInfluences
-        speech.set(pose.opening, Math.max(0, -pose.form), Math.max(0, pose.form), Math.max(0, pose.expression))
+        speech.set(pose.opening, Math.max(0, -pose.form), Math.max(0, pose.form), pose.expression)
+        eyes.set(pose.browLeft, pose.browRight, pose.gaze, pose.gazeY)
         features[0] = pose.blinkLeft
         features[1] = pose.blinkRight
-        face.visible = speech.lengthSq() > .0001 || pose.blinkLeft > .001 || pose.blinkRight > .001
+        face.visible = speech.lengthSq() > .0001 || eyes.lengthSq() > .0001 || pose.blinkLeft > .001 || pose.blinkRight > .001
         renderer.render(scene, camera)
       },
       dispose() {

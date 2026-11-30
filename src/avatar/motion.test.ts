@@ -2,11 +2,12 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
+import { chooseReplyGesture, readReplyGestureCue, REPLY_GESTURE_MS } from './reply-gesture.ts'
 
 // Execute the shipped, single-file host client; no second copy of the motion implementation.
 const client = readFileSync(new URL('../../client/client.js', import.meta.url), 'utf8')
-const { createAvatarMotion, avatarPcmFeatures, avatarPlaybackTime, avatarReplyEmotion } = runInNewContext(
-  client + '\n;({ createAvatarMotion, avatarPcmFeatures, avatarPlaybackTime, avatarReplyEmotion })',
+const { createAvatarMotion, avatarPcmFeatures, avatarPlaybackTime, avatarReplyEmotion, createReplyExpression } = runInNewContext(
+  client + '\n;({ createAvatarMotion, avatarPcmFeatures, avatarPlaybackTime, avatarReplyEmotion, createReplyExpression })',
   { window: { __ModuleLoader__: { load() {} } } },
 )
 
@@ -86,6 +87,62 @@ test('表情强度有界且严肃语境优先，未播出回复与原始输入�
   assert.equal(pose.opening, 0)
 })
 
+test('同一条播报的致谢、说明和追问各有对应表情，覆盖已估算的播放进度', () => {
+  const sample = createReplyExpression('谢谢你的提问。先看屏幕中间。你能看到吗？')
+  assert.ok(sample(.1).smile > .2)
+  assert.equal(sample(.45).smile, 0)
+  assert.ok(sample(.92).browLeft > sample(.92).browRight)
+  assert.equal(sample(.92).smile, 0)
+  const sensitive = createReplyExpression('谢谢告知。听到他去世我很难过。')
+  assert.equal(sensitive(.1).smile, 0)
+  assert.ok(sensitive(.9).smile < 0)
+})
+
+test('表情跨分句平滑过渡，减少动态和紧急停止清除表情，音频口型独立', () => {
+  const motion = createAvatarMotion(() => .5)
+  const neutral = createAvatarMotion(() => .5)
+  const sample = createReplyExpression('谢谢你的提问。你想接着聊吗？')
+  let progress = .15
+  const active = { speaking: true, level: .62, form: -.45 }
+  let pose
+  for (let time = 0; time < 1000; time += 16) {
+    if (time >= 512) progress = .9
+    const expected = neutral(time, active)
+    const next = motion(time, { ...active, expressionCue: () => sample(progress) })
+    assert.equal(next.opening, expected.opening)
+    assert.equal(next.form, expected.form)
+    if (pose) assert.ok(Math.abs(next.browLeft - pose.browLeft) < .055)
+    if (time === 496) assert.ok(next.expression > .18)
+    pose = next
+  }
+  assert.ok(pose.browLeft > pose.browRight + .1)
+  assert.ok(pose.expression < .025)
+  const reduced = motion(1000, { ...active, reducedMotion: true, expressionCue: () => sample(progress) })
+  assert.ok(reduced.opening > .5)
+  assert.equal(reduced.browLeft + reduced.browRight + reduced.expression + reduced.gazeY, 0)
+  const stopped = motion(1016, { ...active, safe: true, expressionCue: () => sample(progress) })
+  assert.equal(stopped.opening + stopped.browRight + stopped.gazeY, 0)
+})
+
+test('眨眼优先落在句间停顿；短瞬态不抬眉，持续重音只产生一个柔和起伏', () => {
+  const motion = createAvatarMotion(() => .5)
+  let firstBlink = 0
+  for (let time = 0; time <= 2480; time += 16) {
+    const level = time >= 1488 && time < 1824 ? 0 : .42
+    if (motion(time, { speaking: true, level }).blink > .5 && !firstBlink) firstBlink = time
+  }
+  assert.ok(firstBlink > 1623 && firstBlink < 1824)
+  const emphasis = createAvatarMotion(() => .5)
+  let peak = 0
+  for (let time = 0; time < 1320; time += 16) {
+    const level = time === 208 || (time >= 640 && time < 800) ? .8 : .14
+    const pose = emphasis(time, { speaking: true, level })
+    if (time < 640) assert.equal(pose.browLeft, 0)
+    else peak = Math.max(peak, pose.browLeft)
+  }
+  assert.ok(peak > .055 && peak < .22)
+})
+
 const hookWindow: any = { __ModuleLoader__: { load({ factory }: any) {
   hookWindow.client = factory(() => ({ Component: class {} }))
 } } }
@@ -117,7 +174,7 @@ test('语音源结束后等待输出设备尾音，不提前清空口型；取�
     getOutputTimestamp: () => ({ contextTime: outputTime, performanceTime: performance.now() - 1 }),
   } }
   let done = false
-  const waiting = hookMath.waitForRoleOutput(playing).then(() => { done = true })
+  const waiting = hookMath.waitForRoleOutput(playing).then((ok: boolean) => { done = ok })
   await delay(30)
   assert.equal(done, false)
   outputTime = 1
@@ -126,9 +183,63 @@ test('语音源结束后等待输出设备尾音，不提前清空口型；取�
   outputTime = 0.9
   const cancelled = hookMath.waitForRoleOutput(playing)
   controller.abort()
-  await cancelled
+  assert.equal(await cancelled, false)
 })
 
+test('首音和尾音使用同一个输出时钟；缓冲调度领先时字幕和动作继续等待', async () => {
+  const { setTimeout: delay } = await import('node:timers/promises')
+  let outputTime = 0.4
+  const playing = { controller: new AbortController(), timeline: [{ start: .5, end: 1 }], context: {
+    state: 'running', currentTime: 1.2,
+    getOutputTimestamp: () => ({ contextTime: outputTime, performanceTime: performance.now() }),
+  } }
+  let started = false
+  const first = hookMath.waitForRoleOutput(playing, .5).then((ok: boolean) => { started = ok })
+  await delay(25)
+  assert.equal(started, false)
+  outputTime = .51
+  await first
+  assert.equal(started, true)
+  const last = hookMath.waitForRoleOutput(playing)
+  outputTime = 1
+  assert.equal(await last, true)
+})
+
+test('已播语句按语境选择收尾动作，拒收过期、未来和未知动作', () => {
+  assert.equal(chooseReplyGesture('gift', 'preset', '收到鲜花啦'), 'thanks')
+  assert.equal(chooseReplyGesture('join', 'preset', '早上好，想聊些什么？'), 'greet')
+  assert.equal(chooseReplyGesture('comment', 'clarification', '能再说具体些吗？'), 'curious')
+  assert.equal(chooseReplyGesture('comment', undefined, '谢谢提醒，这里有危险。'), 'reassure')
+  assert.equal(chooseReplyGesture('comment', undefined, '先检查连接。'), 'nod')
+  assert.equal(chooseReplyGesture('like', 'reaction', '谢谢'), undefined)
+  const cue = { action: 'thanks', at: 1000 }
+  assert.deepEqual(readReplyGestureCue(cue, 1100), cue)
+  assert.equal(readReplyGestureCue(cue, 999), undefined)
+  assert.equal(readReplyGestureCue(cue, 1000 + REPLY_GESTURE_MS), undefined)
+  assert.equal(readReplyGestureCue({ action: 'unknown', at: 1000 }, 1100), undefined)
+})
+
+test('独立窗口从同一动作时刻续播，致谢和追问姿态不同，打断后立即回中性', () => {
+  const { createDialogueMotion, createDialogueBlend } = runInNewContext(
+    client + '\n;({ createDialogueMotion, createDialogueBlend })',
+    { window: { __ModuleLoader__: { load() {} } } },
+  )
+  const inline = createDialogueMotion()
+  const remote = createDialogueMotion()
+  const curious = createDialogueMotion()
+  const midpoint = 1000 + REPLY_GESTURE_MS / 2
+  inline.apply('tail', 1000, { action: 'thanks', age: 0 })
+  remote.apply('tail', midpoint, { action: 'thanks', age: midpoint - 1000 })
+  curious.apply('tail', midpoint, { action: 'curious', age: midpoint - 1000 })
+  const blend = createDialogueBlend()
+  const thankPose = blend(midpoint, inline, {})
+  assert.deepEqual(createDialogueBlend()(midpoint, remote, {}), thankPose)
+  const questionPose = createDialogueBlend()(midpoint, curious, {})
+  assert.ok(questionPose.swing > thankPose.swing && questionPose.nod < thankPose.nod)
+  assert.equal(blend(midpoint + 1, inline, { reducedMotion: true }).nod, 0)
+  inline.interrupt(midpoint + 1)
+  assert.equal(blend(midpoint + 1, inline, {}).nod, 0)
+})
 
 test('倾听到开口保持头部连续，快速音节不会让头部逐帧跟着抽动', () => {
   const motion = createAvatarMotion(() => 0.5)

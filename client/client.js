@@ -28,13 +28,22 @@ function applyVisemePose(viseme, opening, form) {
 // import TS 模块，故内联一份等价实现，测试同样经 vm 执行本文件覆盖）。
 // 弹幕/输入/思考/首音/尾音事件 → 姿态目标；连发弹幕合并 + 重触发限频；
 // 说话期间动作降权不抢口型；打断/安全回中性并递增版本（渲染端据此丢弃旧插值）。
+const REPLY_GESTURE_MS = 840;
+const REPLY_GESTURE_POSES = new Map([
+	["nod", { nod: .52, tilt: 0, brow: .08, gazeX: 0 }],
+	["thanks", { nod: .86, tilt: .08, brow: .28, gazeX: 0 }],
+	["greet", { nod: .30, tilt: -.38, brow: .32, gazeX: 0 }],
+	["curious", { nod: .11, tilt: .61, brow: .42, gazeX: .20 }],
+	["reassure", { nod: .34, tilt: .11, brow: -.18, gazeX: 0 }],
+]);
+
 function createDialogueMotion(random = Math.random) {
 	const NEUTRAL = { gazeX: 0, gazeY: 0, sway: 0, nod: 0, brow: 0, tilt: 0, blendMs: 320 };
 	const RETRIGGER_MS = 1800, THINK_MS = 900, NOD_MS = 260;
-	let phase = "listening", current = NEUTRAL, version = 0, reset = 0;
+	let phase = "listening", current = NEUTRAL, version = 0, reset = 0, closingAt;
 	let lastInteract = -Infinity, lastNod = -Infinity, lastEvent = -Infinity, side = 1;
 	const commit = (targets) => { current = targets; version += 1; return targets; };
-	const apply = (event, at) => {
+	const apply = (event, at, cue) => {
 		if (!Number.isFinite(at)) return current;
 		const now = at < lastEvent ? lastEvent : at;
 		lastEvent = now;
@@ -66,7 +75,10 @@ function createDialogueMotion(random = Math.random) {
 		}
 		if (event === "tail") {
 			if (phase === "safe") return current;
+			const pose = REPLY_GESTURE_POSES.get(cue?.action);
+			closingAt = pose ? at - cue.age : undefined;
 			phase = "closing";
+			if (pose) return commit({ ...NEUTRAL, ...pose, blendMs: REPLY_GESTURE_MS });
 			return commit({ gazeX: current.gazeX * 0.3, gazeY: 0.05, sway: 0, nod: 0.16, brow: 0.1, tilt: 0, blendMs: 520 });
 		}
 		if (event === "interrupt" || event === "safe") {
@@ -82,7 +94,8 @@ function createDialogueMotion(random = Math.random) {
 		return current;
 	};
 	return { apply, interrupt: (at) => apply("interrupt", at ?? lastEvent),
-		get phase() { return phase; }, get targets() { return current; }, get version() { return version; }, get reset() { return reset; } };
+		get phase() { return phase; }, get targets() { return current; }, get version() { return version; },
+		get reset() { return reset; }, get closingAt() { return closingAt; } };
 }
 
 // 对话动作目标 → 渲染端叠加量：安全/减少动态归零，说话期间降权，任何输入有界。
@@ -112,7 +125,7 @@ function createDialogueBlend() {
 		if (target !== motion.targets) {
 			target = motion.targets;
 			from = current;
-			started = now;
+			started = motion.phase === "closing" ? motion.closingAt ?? now : now;
 		}
 		const goal = blendDialogueTargets(target, input);
 		const t = Math.max(0, Math.min(1, (now - started) / target.blendMs));
@@ -173,8 +186,9 @@ function createAvatarMotion(random = Math.random) {
 	let blinkAt = 800 + random() * 2200, blinkStart = -Infinity;
 	let poseAt = 0, poseEnd = 0, poseFrom = 0, poseTo = 0, pose = 0;
 	let modeBefore = 'idle', listenAt = -Infinity, nextListen = Infinity;
-	let nod = 0, emphasisAt = -Infinity, envelope = 0, previousLevel = 0;
-	let gaze = 0, blinkClose = 65, blinkHold = 18, blinkOpen = 115, initialized = false;
+	let nod = 0, emphasisAt = -Infinity, emphasis = 0, envelope = 0, accentLevel = 0, accentSince;
+	let gaze = 0, gazeY = 0, browLeft = 0, browRight = 0;
+	let blinkClose = 65, blinkHold = 18, blinkOpen = 115, initialized = false;
 	// 眨眼细节：左右眼轻微不同步（人眼并非完全同步），并让眉毛随闭眼轻微下压；
 	// 偶尔一次较长的「慢眨眼」让节奏不机械。
 	let blinkLeftLag = 0, blinkRightLag = 0, blinkSlow = false, browDip = 0;
@@ -195,12 +209,23 @@ function createAvatarMotion(random = Math.random) {
 		opening += (desired - opening) * (1 - Math.exp(-dt / (desired > opening ? 12 : 28)));
 		form += ((voiced ? clamp(input.form, -1, 1) : 0) - form) * (1 - Math.exp(-dt / 42));
 		// Facial affect follows the phrase envelope, not each rapid jaw movement.
-		envelope += (level - envelope) * (1 - Math.exp(-dt / 240));
-		if (voiced && level - previousLevel > 0.22 && now - emphasisAt > 1100) emphasisAt = now;
-		previousLevel = level;
-		const mood = mode === 'speaking' ? clamp(input.emotion, -0.35, 0.35) : 0;
-		expression += (mood * (0.6 + envelope * 0.4) - expression) * (1 - Math.exp(-dt / 180));
-		if (now >= blinkAt) {
+		envelope += (level - envelope) * (1 - Math.exp(-dt / 260));
+		accentLevel += (level - accentLevel) * (1 - Math.exp(-dt / (level > accentLevel ? 48 : 105)));
+		accentSince = level > .27 && level - envelope > .11 ? accentSince ?? now : undefined;
+		if (accentSince !== undefined && now - accentSince >= 32 && now - emphasisAt > 1350 &&
+			accentLevel - envelope > .09) {
+			emphasisAt = now;
+			emphasis = clamp((accentLevel - envelope) * 3.6, .3, 1);
+		}
+		const reduced = input.reducedMotion || input.safe;
+		const cue = mode === 'speaking' && !reduced ? input.expressionCue?.() : null;
+		const mood = mode === 'speaking' && !reduced ? clamp(cue?.smile ?? input.emotion, -0.35, 0.35) : 0;
+		expression += (mood * (0.72 + envelope * 0.28) - expression) * (1 - Math.exp(-dt / 190));
+		const quietFor = now - lastVoice;
+		// Prefer a phrase break once a blink is due. Never blink on each consonant or audio chunk.
+		const pauseBlink = mode === 'speaking' && quietFor >= 135 && quietFor < 360 && now >= blinkAt - 650;
+		const blinkDue = now >= blinkAt && (mode !== 'speaking' || !voiced || now - blinkAt >= 550);
+		if (pauseBlink || blinkDue) {
 			blinkStart = now;
 			blinkSlow = random() < 0.18;
 			blinkClose = (blinkSlow ? 95 : 55) + random() * 20;
@@ -233,20 +258,32 @@ function createAvatarMotion(random = Math.random) {
 		const listenAge = now - listenAt;
 		const listenNod = mode === 'listening' && listenAge < 1100 ? Math.sin(ease(listenAge / 1100) * Math.PI) * 0.22 : 0;
 		const emphasisAge = now - emphasisAt;
-		const speechNod = mode === 'speaking' && emphasisAge < 650 ? Math.sin(ease(emphasisAge / 650) * Math.PI) * 0.12 : 0;
+		const beat = (duration) => emphasisAge < duration ? Math.sin(ease(emphasisAge / duration) * Math.PI) * emphasis : 0;
+		const speechNod = mode === 'speaking' ? beat(660) * .15 : 0;
+		const browBeat = mode === 'speaking' ? beat(410) * (cue?.smile < 0 ? .04 : .20) : 0;
 		// Carry pose across turn boundaries, avoiding a snap back to the neutral head.
 		nod += (listenNod + speechNod - nod) * (1 - Math.exp(-dt / 95));
-		gaze += (pose * (mode === 'listening' ? 0.1 : 0.2) - gaze) * (1 - Math.exp(-dt / 180));
-		if (input.safe) { opening = 0; form = 0; expression = 0; lastVoice = -Infinity; held = 0; nod = 0; gaze = 0; envelope = 0; previousLevel = 0; emphasisAt = -Infinity; browDip = 0; }
-		const reduced = input.reducedMotion || input.safe;
+		const gazeTarget = pose * (mode === 'speaking' ? .12 : .21);
+		gaze += (gazeTarget - gaze) * (1 - Math.exp(-dt / 180));
+		const gazeTargetY = mode === 'speaking' ? (cue?.gazeY ?? 0) : mode === 'listening' ? -.04 : 0;
+		gazeY += (gazeTargetY - gazeY) * (1 - Math.exp(-dt / 230));
+		browLeft += ((cue?.browLeft ?? 0) + browBeat - browLeft) * (1 - Math.exp(-dt / 145));
+		browRight += ((cue?.browRight ?? 0) + browBeat * .78 - browRight) * (1 - Math.exp(-dt / 165));
+		if (input.safe) {
+			opening = form = expression = held = nod = gaze = gazeY = envelope = accentLevel = emphasis = browDip = browLeft = browRight = 0;
+			accentSince = undefined;
+			lastVoice = emphasisAt = blinkStart = -Infinity;
+			blinkAt = now + 900;
+		}
 		// 有对齐口型时以 viseme 为准（闭唇/圆唇/横展），否则沿用音频估计的 level/form
 		const viseme = input.safe ? null : input.viseme;
 		const shaped = applyVisemePose(viseme, opening, form);
 		const finalOpening = shaped.opening < 0.003 ? 0 : shaped.opening;
-		return { mode, opening: finalOpening, form: shaped.form, expression,
+		return { mode, opening: finalOpening, form: shaped.form, expression: reduced ? 0 : expression,
 			blink: reduced ? 0 : clamp(blink), blinkLeft: reduced ? 0 : clamp(blinkLeft), blinkRight: reduced ? 0 : clamp(blinkRight),
-			browDip: reduced ? 0 : browDip, breath: reduced ? 0 : breath,
-			gaze: reduced ? 0 : gaze, sway: reduced ? 0 : pose * 0.45, nod: reduced ? 0 : nod };
+			browDip: reduced ? 0 : browDip, browLeft: reduced ? 0 : browLeft, browRight: reduced ? 0 : browRight,
+			breath: reduced ? 0 : breath, gaze: reduced ? 0 : gaze, gazeY: reduced ? 0 : gazeY,
+			sway: reduced ? 0 : pose * 0.45, nod: reduced ? 0 : nod };
 	};
 }
 
@@ -256,6 +293,33 @@ function avatarReplyEmotion(text) {
 	if (/抱歉|难过|危险|不能|不建议|去世|受伤|伤害|遗憾|担心|痛苦/.test(text || '')) return -0.22;
 	if (/谢谢|感谢|欢迎|开心|恭喜|高兴|大家好/.test(text || '')) return 0.24;
 	return 0;
+}
+
+const NEUTRAL_EXPRESSION = { smile: 0, browLeft: 0, browRight: 0, gazeY: 0 };
+
+function createReplyExpression(text) {
+	const clauses = (text || "").match(/[^，。！？?!；;\n]+[，。！？?!；;]*/g) || [];
+	const sensitive = /节哀|去世|受伤|伤害|痛苦/.test(text || "");
+	let length = 0;
+	const spans = clauses.map((clause) => {
+		const mood = avatarReplyEmotion(clause);
+		const query = /[？?]$/.test(clause.trim());
+		const pose = mood < 0 ? { smile: -.16, browLeft: -.16, browRight: -.12, gazeY: .12 } :
+			query ? { smile: sensitive ? 0 : Math.max(0, mood) * .46, browLeft: .30, browRight: .14, gazeY: -.06 } :
+				mood > 0 && !sensitive ? { smile: .28, browLeft: .16, browRight: .12, gazeY: 0 } : NEUTRAL_EXPRESSION;
+		length += speechTextUnits(clause);
+		return { end: length, pose };
+	});
+	return (progress) => {
+		if (!length) return NEUTRAL_EXPRESSION;
+		const position = Math.min(1, Math.max(0, progress || 0)) * length;
+		return spans.find(({ end }) => position < end)?.pose ?? spans.at(-1).pose;
+	};
+}
+
+function speechTextUnits(text) {
+	const tokens = text.match(/\p{Script=Han}|[\p{L}\p{N}]+|[，。！？、；：,.!?]/gu) || [];
+	return tokens.reduce((sum, word) => sum + (/^[\x00-\x7f]+$/.test(word) ? Math.max(1, word.length / 3) : 1), 0);
 }
 
 function avatarPcmFeatures(data, sampleRate, time) {
@@ -288,9 +352,9 @@ function avatarPcmFeatures(data, sampleRate, time) {
 function avatarPlaybackTime(context, now) {
 	if (!context || context.state !== 'running') return null;
 	const stamp = context.getOutputTimestamp?.();
-	if (stamp && stamp.contextTime > 0 && stamp.performanceTime > 0 &&
-		now >= stamp.performanceTime && now - stamp.performanceTime < 250) {
-		return Math.min(context.currentTime, stamp.contextTime + (now - stamp.performanceTime) / 1000);
+	const age = stamp ? now - stamp.performanceTime : Infinity;
+	if (stamp && stamp.contextTime > 0 && stamp.performanceTime > 0 && age >= -10 && age < 250) {
+		return Math.min(context.currentTime, stamp.contextTime + Math.max(0, age) / 1000);
 	}
 	return Math.max(0, context.currentTime - Math.max(0, context.outputLatency || context.baseLatency || 0));
 }
@@ -591,7 +655,7 @@ function createFaceRigRenderer(PIXI, model, image) {
 
 window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 	const react = require("react");
-	const { useState, useEffect, useLayoutEffect, useCallback, useRef, createElement: h } = react;
+	const { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, createElement: h } = react;
 
 	const PANEL_ID = "dafeiyu-live";
 	const DSW_BLUE = "var(--dsw-static-deepseek-500, #4176e6)";
@@ -688,6 +752,9 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 .dfy-role-stage{position:relative;display:grid;place-items:center;min-height:220px;aspect-ratio:16/10;overflow:hidden}
 .dfy-role-art,.dfy-broadcast-avatar{position:absolute;inset:0;display:grid;place-items:center}
 .dfy-role-art[hidden],.dfy-broadcast-avatar[hidden],.dfy-rig-surface[hidden]{display:none}
+.dfy-talk-portrait{position:absolute;inset:0;z-index:2;display:grid;place-items:center;background:#14212b;pointer-events:none}
+.dfy-talk-portrait[hidden]{display:none}
+.dfy-talk-portrait canvas{width:100%;height:100%;object-fit:contain;min-width:0;min-height:0}
 .dfy-stage-voice{position:absolute;top:12px;left:12px;display:flex;align-items:center;gap:8px;border-radius:7px;padding:5px 8px;background:#17303c;color:#fff;font-size:12px}
 .dfy-speech-meter{width:38px;height:4px;border-radius:4px;background:#54616a;overflow:hidden}
 .dfy-speech-meter i{display:block;width:100%;height:100%;background:#94e2d9;transform:scaleX(.05);transform-origin:left}
@@ -1172,12 +1239,12 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 		return settings;
 	}
 
-	function Live2DScene({ entry, onFail, speaking, listening, emotion, mouthLevel, viseme, dialogue, safe, onLipSync, onFrame }) {
+	function Live2DScene({ entry, onFail, speaking, listening, expressionCue, mouthLevel, viseme, dialogue, safe, onLipSync, onFrame }) {
 		const host = useRef(null);
 		const modelRef = useRef(null);
 		const speechRef = useRef({ speaking: false, mouthLevel: null });
 		const [ready, setReady] = useState(false);
-		speechRef.current = { speaking, listening, emotion, mouthLevel, viseme, dialogue, safe };
+		speechRef.current = { speaking, listening, expressionCue, mouthLevel, viseme, dialogue, safe };
 		useEffect(() => {
 			const controller = new AbortController();
 			const urls = new Set();
@@ -1252,9 +1319,9 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 						const add = dialogueBlend(now, speech.dialogue?.current,
 							{ safe: !!speech.safe, reducedMotion: reduced.matches, speaking: !!speech.speaking });
 						const body = bodyMotion(now, pose, add, reduced.matches);
-						set("ParamMouthForm", pose.form * 0.35 + pose.expression);
-						set("ParamBrowLY", pose.expression * 0.25 + add.brow * 0.15 + pose.browDip * 0.5, true);
-						set("ParamBrowRY", pose.expression * 0.25 + add.brow * 0.15 + pose.browDip * 0.5, true);
+						set("ParamMouthForm", pose.form * .55 + pose.expression * .30 * (1 - Math.abs(pose.form)));
+						set("ParamBrowLY", pose.browLeft + add.brow * .32 + pose.browDip, true);
+						set("ParamBrowRY", pose.browRight + add.brow * .32 + pose.browDip, true);
 						if (!reduced.matches) {
 							// Multiply the existing eye state to preserve authored expressions and motion.
 							const eyeStates = [["ParamEyeLOpen", pose.blinkLeft], ["ParamEyeROpen", pose.blinkRight]];
@@ -1263,7 +1330,7 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 								if (p) set(id, core.getParameterValueByIndex(p.index) * (1 - closed));
 							}
 							set("ParamEyeBallX", pose.gaze + add.gaze * 0.6, true);
-							set("ParamEyeBallY", -pose.nod * 0.08 - add.nod * 0.05, true);
+							set("ParamEyeBallY", -pose.gazeY - pose.nod * .08 - add.nod * .05, true);
 							set("ParamAngleX", pose.sway * 2.5 + add.swing * 1.2, true);
 							set("ParamAngleY", -pose.nod * 4 - add.nod * 2, true);
 							set("ParamAngleZ", pose.sway * 1.5 + add.swing * 0.8, true);
@@ -1556,13 +1623,13 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 		} : null };
 	}
 
-	function RolePrototype({ persona, speaking, listening, emotion, mouthLevel, viseme, dialogue, safe, visible = true, idleAllowed = true, onError, onFrame, onMotionReady }) {
+	function RolePrototype({ persona, speaking, listening, expressionCue, mouthLevel, viseme, dialogue, safe, visible = true, idleAllowed = true, onError, onFrame, onMotionReady }) {
 		const target = useRef(null);
 		const [rig, setRig] = useState(null);
 		const [idle, setIdle] = useState(null);
 		const idleScene = useIdleScene(rig && idle, visible && idleAllowed && !speaking && !listening && !safe, onFrame);
 		const speechRef = useRef({});
-		speechRef.current = { speaking, listening, emotion, mouthLevel, viseme, dialogue, safe, visible: visible && !idleScene.active };
+		speechRef.current = { speaking, listening, expressionCue, mouthLevel, viseme, dialogue, safe, visible: visible && !idleScene.active };
 		const motion = useRef(null);
 		motion.current ??= createAvatarMotion();
 		const id = persona.media?.modelId;
@@ -1639,12 +1706,11 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 			torsoFade?.addColorStop(Math.min(.97, pivot / height + .01), "black");
 			torsoFade?.addColorStop(Math.min(1, pivot / height + .09), "transparent");
 			const sleeves = mask ? prepareBodySleeves(image, persona.profileId) : [];
-			const draw = (amount, breath = 0, sway = 0, nod = 0, blink = 0, form = 0, expression = 0, gaze = 0,
-				blinkL = blink, blinkR = blink, browDip = 0, body = { lean: 0, lift: 0, left: 0, right: 0 }) => {
+			const draw = ({ opening: amount = 0, breath = 0, sway = 0, nod = 0, blink = 0, form = 0, expression = 0,
+				gaze = 0, gazeY = 0, blinkLeft = 0, blinkRight = 0, browLeft = 0, browRight = 0 } = {},
+				body = { lean: 0, lift: 0, left: 0, right: 0 }) => {
 				face?.update({ ...faceMouthControls(amount, form), smile: expression,
-					blinkLeft: blinkL, blinkRight: blinkR,
-					browLeft: expression * .6 + browDip, browRight: expression * .5 + browDip,
-					gazeX: gaze, gazeY: -nod });
+					blinkLeft, blinkRight, browLeft, browRight, gazeX: gaze, gazeY });
 				context.clearRect(0, 0, width, height);
 				const skew = mask ? -.046 * body.lean : 0;
 				const roll = mask ? .012 * (body.right - body.left) : 0;
@@ -1704,7 +1770,7 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 					context.restore();
 				}
 			};
-			draw(0);
+			draw();
 			const tick = (now) => {
 				frame = requestAnimationFrame(tick);
 				const speech = speechRef.current;
@@ -1716,12 +1782,13 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 				const add = dialogueBlend(now, speech.dialogue?.current,
 					{ safe: !!speech.safe, reducedMotion: reduced.matches, speaking: !!speech.speaking });
 				const body = bodyMotion(now, pose, add, reduced.matches);
-				draw(pose.opening, pose.breath, pose.sway + add.swing * 0.35, pose.nod + add.nod * 0.7,
-					Math.max(pose.blink, Math.max(0, pose.expression) * 0.25), pose.form + pose.expression * 0.4,
-					pose.expression + add.brow * 0.25, pose.gaze + add.gaze * 0.6,
-					pose.blinkLeft, pose.blinkRight, pose.browDip, body);
+				draw({ ...pose, sway: pose.sway + add.swing * .35, nod: pose.nod + add.nod * .7,
+					gaze: pose.gaze + add.gaze * .6, gazeY: pose.gazeY - (pose.nod + add.nod) * .20,
+					browLeft: pose.browLeft + pose.browDip + add.brow * .35,
+					browRight: pose.browRight + pose.browDip + add.brow * .35 }, body);
 				if (!mask && dsh && !reduced.matches) {
-					surface.style.transform = `translate(${pose.sway}%, ${-pose.breath * 0.55 + pose.nod * 0.6}%) rotate(${pose.sway}deg)`;
+					const sway = pose.sway + add.swing * 2;
+					surface.style.transform = `translate(${sway}%, ${-pose.breath * 0.55 + (pose.nod + add.nod) * 0.9}%) rotate(${sway}deg)`;
 				} else surface.style.transform = "";
 				lastPose = now;
 				onFrame?.();
@@ -1807,17 +1874,18 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 		return riggedRuntime;
 	}
 
-	function RiggedRole({ persona, speaking, listening, emotion, mouthLevel, safe, onFrame }) {
+	function RiggedRole({ persona, speaking, listening, expressionCue, mouthLevel, dialogue, safe, onFrame }) {
 		const host = useRef(null);
 		const [status, setStatus] = useState("loading");
 		const [posterFailed, setPosterFailed] = useState(false);
 		const input = useRef(null);
-		input.current = { speaking, listening, emotion, mouthLevel, safe, onFrame };
+		input.current = { speaking, listening, expressionCue, mouthLevel, dialogue, safe, onFrame };
 		const id = persona.media.modelId;
 		useEffect(() => {
 			const controller = new AbortController();
 			const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
 			const face = createAvatarMotion();
+			const blend = createDialogueBlend();
 			let stage, frame, previous = 0;
 			const fail = () => {
 				cancelAnimationFrame(frame);
@@ -1838,7 +1906,12 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 								const state = input.current;
 								const sample = state.mouthLevel?.sample?.() || { level: state.mouthLevel?.() || 0 };
 								const pose = face(now, { ...state, ...sample, reducedMotion: reduced.matches });
-								stage.render({ pose });
+								const add = blend(now, state.dialogue?.current, { ...state, reducedMotion: reduced.matches });
+								const dip = state.dialogue?.current?.phase === "closing" ? add.nod * .42 : 0;
+								stage.render({ pose: { ...pose, gaze: pose.gaze + add.gaze * .5,
+									browLeft: pose.browLeft + pose.browDip + add.brow * .35,
+									browRight: pose.browRight + pose.browDip + add.brow * .35,
+									blinkLeft: Math.max(pose.blinkLeft, dip), blinkRight: Math.max(pose.blinkRight, dip) } });
 								state.onFrame?.();
 								previous = now;
 							}
@@ -1859,7 +1932,52 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 				onError: () => setPosterFailed(true) }) : status !== "ready" ? h("span", { className: "dfy-role-initial" }, persona.name) : null);
 	}
 
-	function EciyuanPreview({ persona, entry, sceneUrl, prototype, rigged, fallback, speaking, listening, subtitle, captionProgress, mouthLevel, message }) {
+	function TalkPortrait({ sample }) {
+		const layer = useRef(null);
+		useEffect(() => {
+			if (!sample || !layer.current) return;
+			const surface = layer.current;
+			const canvas = surface.firstChild;
+			const context = canvas.getContext("2d");
+			if (!context) return;
+			let disposed = false, timer, loading, shown;
+			const tick = () => {
+				const wanted = sample();
+				const inRange = (frame) => frame && wanted?.id === frame.id &&
+					frame.index <= wanted.index && wanted.index - frame.index <= 2;
+				surface.hidden = !inRange(shown);
+				if (wanted && !loading && (!shown || wanted.id !== shown.id || wanted.index !== shown.index)) {
+					const image = loading = new Image();
+					const clear = () => { if (loading === image) loading = null; };
+					image.onload = () => {
+						clear();
+						const current = sample();
+						if (disposed || wanted.id !== current?.id || current.index - wanted.index > 2 || wanted.index > current.index) return;
+						if (canvas.width !== image.naturalWidth || canvas.height !== image.naturalHeight) {
+							canvas.width = image.naturalWidth;
+							canvas.height = image.naturalHeight;
+						}
+						context.drawImage(image, 0, 0);
+						shown = wanted;
+						surface.hidden = false;
+					};
+					image.onerror = clear;
+					image.src = "/api/dafeiyu/talklikeyou/frame?" + new URLSearchParams({ id: wanted.id, index: wanted.index });
+				}
+				timer = setTimeout(tick, 20);
+			};
+			tick();
+			return () => {
+				disposed = true;
+				clearTimeout(timer);
+				if (loading) { loading.onload = loading.onerror = null; loading.removeAttribute("src"); }
+				surface.hidden = true;
+			};
+		}, [sample]);
+		return h("div", { className: "dfy-talk-portrait", hidden: true, ref: layer, "aria-hidden": true }, h("canvas"));
+	}
+
+	function EciyuanPreview({ persona, entry, sceneUrl, prototype, rigged, fallback, speaking, listening, subtitle, captionProgress, mouthLevel, message, gesture, talkFrame }) {
 		const [failure, setFailure] = useState("");
 		const [portraitUnavailable, setPortraitUnavailable] = useState(false);
 		const [mouthReady, setMouthReady] = useState(null);
@@ -1867,19 +1985,20 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 		const model = !rigged && entry && !failure && (mouthReady !== false || !prototype || prototypeFailed);
 		const rig = !rigged && !model && prototype && !prototypeFailed;
 		const attending = (listening || !!message) && !speaking;
-		const emotion = speaking ? avatarReplyEmotion(subtitle) : 0;
-		const { dialogue, engaged } = useDialoguePresentation({ speaking, listening: attending, profileId: persona.profileId, allowTail: false });
+		const expressionCue = useReplyExpression(subtitle, captionProgress);
+		const { dialogue, engaged } = useDialoguePresentation({ speaking, listening: attending, profileId: persona.profileId, gesture });
 		const scene = useIdleScene(!rigged && !model && !rig && sceneUrl, !speaking && !engaged);
 		return h("div", { className: "dfy-role-preview" },
 			h("div", { className: "dfy-role-stage", style: { background: persona.theme?.bg, color: persona.theme?.accent } },
 				h("span", { className: "dfy-pet-ai" }, persona.aiLabelText || "AI 生成内容"),
 				h("div", { className: "dfy-role-art", hidden: scene.active },
-					rigged ? h(RiggedRole, { persona, speaking, listening: attending, emotion, mouthLevel }) :
-					model ? h(Live2DScene, { entry, speaking, listening: attending, emotion, mouthLevel, dialogue, onFail: setFailure, onLipSync: setMouthReady }) :
-					rig ? h(RolePrototype, { key: persona.profileId, persona, speaking, listening: attending, emotion, mouthLevel, dialogue, visible: !scene.active, idleAllowed: !engaged, onError: () => setPrototypeFailed(true) }) :
+					rigged ? h(RiggedRole, { persona, speaking, listening: attending, expressionCue, mouthLevel, dialogue }) :
+					model ? h(Live2DScene, { entry, speaking, listening: attending, expressionCue, mouthLevel, dialogue, onFail: setFailure, onLipSync: setMouthReady }) :
+					rig ? h(RolePrototype, { key: persona.profileId, persona, speaking, listening: attending, expressionCue, mouthLevel, dialogue, visible: !scene.active, idleAllowed: !engaged, onError: () => setPrototypeFailed(true) }) :
 						portraitUnavailable || !persona.media.portraitUrl ? h("span", { className: "dfy-role-initial" }, persona.name) :
 							h("img", { src: persona.media.portraitUrl, alt: persona.name + "的官方立绘", onError: () => setPortraitUnavailable(true) })),
 				scene.props ? h("video", { ...scene.props, "aria-label": persona.name + "的待机动画" }) : null,
+				speaking && talkFrame ? h(TalkPortrait, { sample: talkFrame }) : null,
 				speaking && !rigged && !model && !rig ? h("span", { className: "dfy-stage-voice" }, "正在说话", h(SpeechMeter, { level: mouthLevel })) : null,
 				h(StageMessage, { message })),
 			h("div", { className: "dfy-role-caption" },
@@ -1894,12 +2013,12 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 		return message ? h("p", { className: "dfy-stage-message" }, message.author + " · " + message.text) : null;
 	}
 
-	function PreviewCanvas({ preview, compact, entry, sceneUrl, prototype, rigged, fallback, speaking, listening, subtitle, captionProgress, mouthLevel, message }) {
+	function PreviewCanvas({ preview, compact, entry, sceneUrl, prototype, rigged, fallback, speaking, listening, subtitle, captionProgress, mouthLevel, message, gesture, talkFrame }) {
 		const persona = preview?.persona;
 		if (!persona?.media) return null;
 		const onStage = preview.scene?.danmakuOverlay !== false ? message : null;
 		return h(EciyuanPreview, { key: persona.profileId + ":" + (entry?.id || "") + ":" + (sceneUrl || ""),
-			persona, entry, sceneUrl, prototype, rigged, fallback, speaking, listening, subtitle, captionProgress, mouthLevel, message: onStage });
+			persona, entry, sceneUrl, prototype, rigged, fallback, speaking, listening, subtitle, captionProgress, mouthLevel, message: onStage, gesture, talkFrame });
 	}
 
 	function WorkbenchControls({ status, act, busy, goTab, officialUrl, connected }) {
@@ -2438,9 +2557,12 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 	// ------------------------------------------------------------------ 直播预览
 
 	function estimateSpeechDuration(text) {
-		const tokens = text.match(/\p{Script=Han}|[\p{L}\p{N}]+|[，。！？、；：,.!?]/gu) || [];
-		const units = tokens.reduce((sum, word) => sum + (/^[\x00-\x7f]+$/.test(word) ? Math.max(1, word.length / 3) : 1), 0);
-		return Math.max(1, units / 4.3);
+		return Math.max(1, speechTextUnits(text) / 4.3);
+	}
+
+	function useReplyExpression(text, progress) {
+		const expression = useMemo(() => createReplyExpression(text), [text]);
+		return () => expression(progress?.());
 	}
 
 	function useLocalSpeech(role) {
@@ -2463,12 +2585,13 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 			setPhase("idle");
 			setNote("已停止朗读");
 		};
-		const speak = (text, voiceId) => {
+		const speak = (text, voiceId, onDone) => {
 			cancel();
 			setPhase("idle");
 			const synth = window.speechSynthesis;
 			if (!synth || !window.SpeechSynthesisUtterance) {
 				setNote("当前浏览器不支持朗读");
+				onDone?.(false);
 				return;
 			}
 			const voices = synth.getVoices().filter((voice) => voice.localService && /^zh(?:[-_]|$)/i.test(voice.lang));
@@ -2478,6 +2601,7 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 			candidates[role.index % candidates.length] : candidates[0];
 			if (!voice) {
 				setNote("浏览器未提供本地中文音色，请在系统中启用后重试");
+				onDone?.(false);
 				return;
 			}
 			const item = new SpeechSynthesisUtterance(text);
@@ -2500,14 +2624,15 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 			item.onboundary = (event) => {
 				if (utterance.current === item && caption.current && event.charIndex > 0) caption.current.boundary = event.charIndex / text.length;
 			};
-			const finish = (message) => {
+			const finish = (message, ok = false) => {
 				if (utterance.current !== item) return;
 				utterance.current = null;
 				caption.current = null;
 				setPhase("idle");
 				setNote(message);
+				onDone?.(ok);
 			};
-			item.onend = () => finish("朗读完成");
+			item.onend = () => finish("朗读完成", true);
 			item.onerror = () => finish("朗读失败，请检查系统音色后重试");
 			try { synth.speak(item); } catch { finish("朗读失败，请重试"); }
 		};
@@ -2641,20 +2766,21 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 		return () => ({ level: 0, form: 0 });
 	}
 
-	function waitForRoleOutput(playing) {
-		const end = playing.timeline.at(-1)?.end;
+	function waitForRoleOutput(playing, position = playing.timeline.at(-1)?.end) {
 		const signal = playing.controller.signal;
-		if (end === undefined || signal.aborted) return Promise.resolve();
+		if (position === undefined || signal.aborted) return Promise.resolve(false);
 		return new Promise((resolve) => {
 			let timer;
 			const deadline = performance.now() + 1000;
-			const done = () => { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); };
+			const done = (ok) => { clearTimeout(timer); signal.removeEventListener("abort", cancel); resolve(ok); };
+			const cancel = () => done(false);
 			const check = () => {
 				const time = avatarPlaybackTime(playing.context, performance.now());
-				if (signal.aborted || time === null || time >= end || performance.now() >= deadline) done();
+				if (time !== null && time >= position) done(true);
+				else if (performance.now() >= deadline) cancel();
 				else timer = setTimeout(check, 10);
 			};
-			signal.addEventListener("abort", done, { once: true });
+			signal.addEventListener("abort", cancel, { once: true });
 			check();
 		});
 	}
@@ -2722,9 +2848,10 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 			appendRoleChunk(playing, start, buffer);
 			source.start(start);
 			if (initial) {
-				playing.startTimer = setTimeout(() => {
-					if (!signal.aborted && context.state === "running") onStart(message.voiceName);
-				}, Math.max(0, (start - context.currentTime) * 1000));
+				void waitForRoleOutput(playing, start).then((started) => {
+					if (started) onStart(message.voiceName);
+					else if (!signal.aborted) playing.controller.abort(new Error("音频输出设备未开始播放"));
+				});
 			}
 		}
 		try {
@@ -2748,14 +2875,21 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 					resolve();
 				});
 			});
-			await waitForRoleOutput(playing);
+			return await waitForRoleOutput(playing);
 		} finally {
 			signal.removeEventListener("abort", aborted);
 			await reader.cancel().catch(() => {});
 		}
 	}
 
-	function useRoleSpeech(profileId, stageContext) {
+	function releaseTalkPortrait(portrait) {
+		if (!portrait) return;
+		fetch("/api/dafeiyu/talklikeyou/stop", {
+			method: "POST", headers: jsonHeaders, body: JSON.stringify({ id: portrait.id }), keepalive: true,
+		}).catch(() => {});
+	}
+
+	function useRoleSpeech(profileId, stageContext, enablePortrait) {
 		const browser = useLocalSpeech(ROLE_BROWSER_VOICES[profileId]);
 		const [phase, setPhase] = useState("idle");
 		const [note, setNote] = useState("");
@@ -2766,7 +2900,7 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 			active.current = null;
 			if (!playing) return;
 			playing.controller.abort();
-			clearTimeout(playing.startTimer);
+			releaseTalkPortrait(playing.portrait);
 			for (const source of playing.sources) {
 				try { source.stop(); } catch { /* The source already ended. */ }
 			}
@@ -2808,6 +2942,14 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 		}, []);
 		const level = useCallback(() => sample().level, [sample]);
 		level.sample = sample;
+		const talkFrame = useCallback(() => {
+			const playing = active.current;
+			if (!playing?.portrait) return;
+			const { audio, context, portrait, portraitStart } = playing;
+			const clock = avatarPlaybackTime(context, performance.now());
+			const elapsed = audio && !audio.paused ? audio.currentTime : clock === null ? NaN : clock - portraitStart;
+			if (elapsed >= 0) return { id: portrait.id, index: Math.floor(elapsed * portrait.fps) };
+		}, []);
 		const captionProgress = useCallback(() => usingBrowser.current ? browser.captionProgress() : roleCaptionProgress(active.current),
 			[browser.captionProgress]);
 		const speak = async (text, voiceId, interactionId, stage) => {
@@ -2839,7 +2981,7 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 				const response = await fetch("/api/dafeiyu/preview/role-speech", {
 					method: "POST", headers: jsonHeaders,
 					body: JSON.stringify({ profileId, text: text.slice(0, 500), interactionId, stream: !!playing.context,
-						stageOwner: stage?.owner, playbackKey: stage?.key }), signal: playing.controller.signal,
+						stageOwner: stage?.owner, playbackKey: stage?.key, portrait: enablePortrait || undefined }), signal: playing.controller.signal,
 				});
 				if (response.headers.get("content-type")?.includes("application/x-ndjson")) {
 					playing.streaming = true;
@@ -2848,19 +2990,21 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 						await Promise.race([context.resume(), new Promise((_, reject) =>
 							setTimeout(() => reject(new Error("请点击朗读以播放语音")), 700))]);
 					}
-					await playRoleStream(response, playing, (name) => {
+					const ok = await playRoleStream(response, playing, (name) => {
 						if (active.current !== playing) return;
 						setPhase("speaking");
 						setNote("正在朗读 · " + name + "（本地参考音色）");
 					});
-					finish("朗读完成", true);
+					finish(ok ? "朗读完成" : "音频输出中断", ok);
 					return;
 				}
 				const result = await response.json();
-				if (active.current !== playing) return;
+				if (active.current !== playing) { releaseTalkPortrait(result.result?.portrait); return; }
 				if (!result.ok) throw Object.assign(new Error(result.error || "角色音色暂不可用"), { status: response.status, fallback: result.fallback });
+				playing.portrait = result.result.portrait;
 				const bytes = decodeAsset(result.result.audioBase64);
-				if (stageContext) {
+				const pictures = playing.portrait ? " · TalkLikeYou" : result.result.portrait === null ? " · 本地形象" : "";
+				if (stageContext || (playing.portrait && playing.context?.state === "running")) {
 					const context = playing.context;
 					if (!context || context.state !== "running") throw new Error("请重新启用播出音频");
 					const buffer = await context.decodeAudioData(bytes.buffer);
@@ -2871,20 +3015,23 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 					analyser.connect(context.destination);
 					const source = context.createBufferSource();
 					const start = context.currentTime + 0.025;
+					playing.portraitStart = start;
 					source.buffer = buffer;
 					source.connect(analyser);
 					playing.sources.add(source);
-					source.onended = () => { void waitForRoleOutput(playing).then(() => finish("朗读完成", true)); };
+					source.onended = () => { void waitForRoleOutput(playing).then((ok) =>
+						finish(ok ? "朗读完成" : "音频输出中断", ok)); };
 					appendRoleChunk(playing, start, buffer);
 					playing.captionComplete = true;
 					source.start(start);
-					playing.startTimer = setTimeout(() => {
-						if (active.current === playing && context.state === "running") {
+					void waitForRoleOutput(playing, start).then((started) => {
+						if (active.current !== playing) return;
+						if (started) {
 							setPhase("speaking");
 							setNote("正在朗读 · " + result.result.voiceName +
-								(result.result.source === "reference" ? "（本地参考音色）" : "（系统音色）"));
-						}
-					}, 25);
+								(result.result.source === "reference" ? "（本地参考音色）" : "（系统音色）") + pictures);
+						} else finish("音频输出设备未开始播放");
+					});
 					return;
 				}
 				playing.sampleWav = wavMouthSample(bytes);
@@ -2894,7 +3041,7 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 					if (active.current !== playing) return;
 					setPhase("speaking");
 					setNote("正在朗读 · " + result.result.voiceName +
-						(result.result.source === "reference" ? "（本地参考音色）" : "（系统音色）"));
+						(result.result.source === "reference" ? "（本地参考音色）" : "（系统音色）") + pictures);
 				};
 				audio.onended = () => finish("朗读完成", true);
 				audio.onerror = () => finish("角色语音播放失败");
@@ -2909,17 +3056,19 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 					finish(error.name === "NotAllowedError" ? "请点击朗读以播放语音" : "角色语音播放失败");
 					return;
 				}
+				const done = playing.onDone;
+				playing.onDone = undefined;
 				cancelAudio();
 				setPhase("idle");
 				setNote(error.message);
 				if (error.fallback === true || error.status === 404 || (!error.status && (error instanceof TypeError || error.name === "SyntaxError"))) {
 					usingBrowser.current = true;
-					browser.speak(text, voiceId);
-				}
+					browser.speak(text, voiceId, done);
+				} else done?.(false);
 			}
 		};
 		return { speak, stop, phase: usingBrowser.current ? browser.phase : phase,
-			note: usingBrowser.current ? browser.note : note, level, captionProgress };
+			note: usingBrowser.current ? browser.note : note, level, captionProgress, talkFrame: enablePortrait ? talkFrame : undefined };
 	}
 
 
@@ -3340,9 +3489,9 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 		return h("canvas", { ref: target, className: "dfy-original-stage-mouth", "aria-hidden": true });
 	}
 
-	function BroadcastPicture({ persona, layout, scene: sceneSettings, artwork, visible = true, live, safe, speaking, listening, engaged, line, captionProgress, mouthLevel, viseme, dialogue, turns, onFrame }) {
+	function BroadcastPicture({ persona, layout, scene: sceneSettings, artwork, visible = true, live, safe, speaking, listening, engaged, line, captionProgress, mouthLevel, viseme, dialogue, turns, onFrame, talkFrame }) {
 		const { roomBackdrop, model, prototype, rigged, markPrototypeMotion, setFailure, setPrototypeFailure, scenes, originalStages } = artwork;
-		const emotion = speaking ? avatarReplyEmotion(line) : 0;
+		const expressionCue = useReplyExpression(line, captionProgress);
 		const sceneId = persona?.media?.modelId;
 		const original = findOriginalStage(sceneSettings, originalStages, persona?.profileId);
 		const frames = useOriginalMouthTrack(original?.id);
@@ -3372,14 +3521,15 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 			h("div", { className: "dfy-broadcast-art" },
 				h("div", { className: "dfy-broadcast-avatar" + (matte ? " dfy-stage-matte" : ""), hidden: scene.active,
 					style: matte ? { "--stage-matte": `url("${matte}")` } : undefined },
-					rigged ? h(RiggedRole, { key: persona.profileId, persona, speaking, listening, emotion, mouthLevel, safe, onFrame }) :
-					model ? h(Live2DScene, { key: model.id, entry: model, speaking, listening, emotion, mouthLevel, viseme, dialogue, safe, onFrame,
+					rigged ? h(RiggedRole, { key: persona.profileId, persona, speaking, listening, expressionCue, mouthLevel, dialogue, safe, onFrame }) :
+					model ? h(Live2DScene, { key: model.id, entry: model, speaking, listening, expressionCue, mouthLevel, viseme, dialogue, safe, onFrame,
 						onFail: () => setFailure(model.id), onLipSync: (ok) => { if (!ok && prototype) setFailure(model.id); } }) :
-						prototype ? h(RolePrototype, { key: persona.profileId, persona, speaking, listening, emotion, mouthLevel, viseme, dialogue, safe, visible: !scene.active, idleAllowed: !engaged, onFrame,
+						prototype ? h(RolePrototype, { key: persona.profileId, persona, speaking, listening, expressionCue, mouthLevel, viseme, dialogue, safe, visible: !scene.active, idleAllowed: !engaged, onFrame,
 							onMotionReady: markPrototypeMotion, onError: () => setPrototypeFailure(persona.profileId) }) :
 							persona?.media?.portraitUrl ? h("img", { src: persona.media.portraitUrl, alt: persona.name }) :
 								persona ? h("span", { className: "dfy-role-initial" }, persona.name) : null),
 				scene.props ? h("video", { ...scene.props, "aria-hidden": true }) : null) : null,
+		!safe && visible && speaking && talkFrame ? h(TalkPortrait, { sample: talkFrame }) : null,
 		!safe && visible && speaking && line ? h(SpeechCaption, { className: "dfy-broadcast-caption", line, progress: captionProgress }) : null);
 	}
 
@@ -3413,10 +3563,11 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 			let timer;
 			const send = async () => {
 				const started = performance.now();
-				const { speaking, listening, subtitle, captionProgress, level, safe, profileId } = current.current;
+				const { speaking, listening, subtitle, captionProgress, level, safe, profileId, gesture, talkFrame } = current.current;
 				const sample = speaking ? (level.sample?.() || { level: level(), form: 0 }) : { level: 0, form: 0 };
 				const body = JSON.stringify({ owner: owner.current, playbackVersion: playbackVersion.current, speaking, listening, subtitle, safe, profileId,
-					...sample, captionProgress: speaking ? captionProgress() : undefined, sampledAt: Date.now() });
+					...sample, gesture, talk: speaking ? talkFrame?.() : undefined,
+					captionProgress: speaking ? captionProgress() : undefined, sampledAt: Date.now() });
 				try {
 					const response = await fetch("/api/dafeiyu/broadcast-window/frame", {
 						method: "POST", headers: jsonHeaders, body,
@@ -3436,7 +3587,17 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 		return { open, pending, notice, control };
 	}
 
-	function useDialoguePresentation({ safe, speaking, listening, profileId, version, turns, allowTail = true }) {
+	function useReplyGesture() {
+		const [gesture, setGesture] = useState(null);
+		useEffect(() => {
+			if (!gesture) return;
+			const timer = setTimeout(() => setGesture(null), Math.max(0, gesture.at + REPLY_GESTURE_MS - Date.now()));
+			return () => clearTimeout(timer);
+		}, [gesture]);
+		return [gesture, setGesture];
+	}
+
+	function useDialoguePresentation({ safe, speaking, listening, profileId, version, turns, gesture }) {
 		const dialogue = useRef(null);
 		dialogue.current ??= createDialogueMotion();
 		const edge = useRef(null);
@@ -3454,21 +3615,23 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 			const continuous = previous && !previous.safe && previous.profileId === profileId && previous.version === version;
 			if (previous?.safe) motion.apply("resume", now);
 			else if (!continuous) motion.interrupt(now);
+			const age = gesture ? Date.now() - gesture.at : -1;
 			if (speaking) motion.apply("speak", now);
-			else if (listening) {
-				const timer = setTimeout(() => motion.apply("think", performance.now()), 320);
-				return () => clearTimeout(timer);
-			}
-			else if (continuous && previous.speaking && allowTail) {
-				const { blendMs } = motion.apply("tail", now);
+			else if (REPLY_GESTURE_POSES.has(gesture?.action) && age >= 0 && age < REPLY_GESTURE_MS) {
+				motion.apply("tail", now, { action: gesture.action, age });
 				setClosing(true);
 				const timer = setTimeout(() => {
 					motion.interrupt(performance.now());
+					if (listening) motion.apply("think", performance.now());
 					setClosing(false);
-				}, blendMs);
+				}, REPLY_GESTURE_MS - age);
 				return () => clearTimeout(timer);
-			} else if (continuous && (previous.listening || previous.speaking)) motion.interrupt(now);
-		}, [safe, speaking, listening, profileId, version, allowTail]);
+			} else if (listening) {
+				if (motion.phase === "closing") motion.interrupt(now);
+				const timer = setTimeout(() => motion.apply("think", performance.now()), 320);
+				return () => clearTimeout(timer);
+			} else if (motion.phase === "closing" || (continuous && (previous.listening || previous.speaking))) motion.interrupt(now);
+		}, [safe, speaking, listening, profileId, version, gesture?.action, gesture?.at]);
 
 		useEffect(() => {
 			if (!turns?.length) { seenTurns.current.clear(); return; }
@@ -3497,6 +3660,7 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 		const [frame, setFrame] = useState({ safe: true });
 		const latest = useRef({ level: 0, form: 0, sampledAt: 0 });
 		const captionProgress = useCallback(() => latest.current.captionProgress, []);
+		const talkFrame = useCallback(() => Date.now() - latest.current.sampledAt < 160 ? latest.current.talk : undefined, []);
 		const mouthLevel = useCallback(() => Date.now() - latest.current.sampledAt < 160 ? latest.current.level : 0, []);
 		mouthLevel.sample = () => ({ level: mouthLevel(), form: mouthLevel() ? latest.current.form : 0 });
 		const metrics = useRef({ frameAges: [], renderIntervals: [], lastRender: 0, staleFrames: 0 });
@@ -3523,7 +3687,7 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 		const artwork = useBroadcastArtwork(persona, catalog);
 		const safe = !preview || frame.safe || frame.profileId !== persona?.profileId;
 		const motion = useDialoguePresentation({ safe, speaking: frame.speaking, listening: frame.listening,
-			profileId: persona?.profileId, version: frame.version, turns });
+			profileId: persona?.profileId, version: frame.version, turns, gesture: frame.gesture });
 
 		useEffect(() => {
 			window.webkit?.messageHandlers?.broadcastReady?.postMessage("ready");
@@ -3541,7 +3705,8 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 					// Only server-accepted samples reach the renderer after a version change.
 					latest.current = result;
 					setFrame((old) => old.safe === result.safe && old.profileId === result.profileId && old.speaking === result.speaking &&
-						old.listening === result.listening && old.subtitle === result.subtitle && old.version === result.version ? old : result);
+						old.listening === result.listening && old.subtitle === result.subtitle && old.version === result.version &&
+						old.gesture?.at === result.gesture?.at && old.gesture?.action === result.gesture?.action ? old : result);
 				} catch { reset(); }
 			};
 			stream.onerror = reset;
@@ -3595,7 +3760,7 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 		return h("main", { className: "dfy-root dfy-output-window" },
 			h(BroadcastPicture, { persona, layout: preview?.scene?.broadcastLayout || "portrait", scene: preview?.scene, artwork, live, safe,
 				speaking: frame.speaking, listening: frame.listening, line: frame.subtitle, captionProgress, mouthLevel, dialogue: motion.dialogue,
-				engaged: motion.engaged, turns, onFrame }));
+				engaged: motion.engaged, turns, onFrame, talkFrame: persona?.talkLikeYou ? talkFrame : undefined }));
 	}
 
 	function BroadcastStage({ status, settings, preview, catalog, visible, emergency, controls, publish, refresh, reloadCatalog }) {
@@ -3612,15 +3777,17 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 		const [output, setOutput] = useState("");
 		const [line, setLine] = useState("");
 		const [turns, setTurns] = useState([]);
+		const [gesture, setGesture] = useReplyGesture();
 		const owner = useRef(null);
 		owner.current ??= crypto.randomUUID();
 		const audio = useRef(null);
 		const completed = useRef(null);
 		const active = useRef(null);
+		const gestureUntil = useRef(0);
 		const handlers = useRef(null);
 		const unlock = useRef(null);
 		const persona = preview?.persona;
-		const speech = useRoleSpeech(persona?.profileId, audio);
+		const speech = useRoleSpeech(persona?.profileId, audio, persona?.talkLikeYou);
 		handlers.current = { speech, persona };
 		const live = status?.liveStatus === "live_confirmed";
 		const safe = emergency || status?.liveStatus === "safe_scene";
@@ -3638,7 +3805,7 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 		const speaking = speech.phase === "speaking" && !safe;
 		const listening = !safe && !speaking && (speech.phase === "pending" ||
 			(live && turns.some((turn) => ["queued", "thinking"].includes(turn.status))));
-		const motion = useDialoguePresentation({ safe, speaking, listening, profileId: persona?.profileId, turns, allowTail: armed });
+		const motion = useDialoguePresentation({ safe, speaking, listening, profileId: persona?.profileId, turns, gesture });
 
 		useEffect(() => {
 			if (!live || safe) { setTurns([]); return; }
@@ -3668,6 +3835,9 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 			unlock.current = null;
 			handlers.current.speech.stop();
 			active.current = null;
+			completed.current = null;
+			gestureUntil.current = 0;
+			setGesture(null);
 			// 暂停播出声音 = 打断：让独立窗口作废在途口型与动作（旧版本上行帧随后被拒收）
 			fetch("/api/dafeiyu/broadcast-window/interrupt", {
 				method: "POST", headers: jsonHeaders, keepalive: true,
@@ -3675,7 +3845,7 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 			}).catch(() => {});
 			setLine("");
 			setArmed(false);
-		}, []);
+		}, [setGesture]);
 		useEffect(() => {
 			const quit = () => { stop(); release(); };
 			window.addEventListener("pagehide", quit);
@@ -3700,7 +3870,7 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 					const response = await fetch("/api/dafeiyu/interaction/stage", {
 						method: "POST", credentials: "same-origin", headers: jsonHeaders,
 						body: JSON.stringify({ owner: owner.current, profileId: handlers.current.persona?.profileId, playingKey: active.current?.key,
-							completedKey: ack?.key, completedOk: ack?.ok }),
+							completedKey: ack?.key, completedOk: ack?.ok, holdNext: Date.now() < gestureUntil.current }),
 						signal: AbortSignal.any([lifecycle.signal, AbortSignal.timeout(1800)]),
 					});
 					const result = await response.json();
@@ -3710,9 +3880,20 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 					if (completed.current === ack) completed.current = null;
 					const { speech, persona } = handlers.current;
 					if (active.current && (!result.owner || active.current.runId !== result.runId || result.activeKey !== active.current.key)) {
-						speech.stop();
+						if (!result.owner || active.current.runId !== result.runId || ack?.key !== active.current.key) {
+							speech.stop();
+							gestureUntil.current = 0;
+							setGesture(null);
+						}
 						active.current = null;
+						completed.current = null;
 						setLine("");
+					}
+					if (!result.owner) { gestureUntil.current = 0; setGesture(null); }
+					if (active.current && !completed.current && audio.current?.state !== "running") {
+						stop();
+						setNotice("播出音频已断开，请重新启用");
+						return;
 					}
 					setNotice(result.runId && !result.owner ? "另一个 DSH 页面正在播出" : "");
 					if (result.reply && result.owner && !active.current) {
@@ -3721,13 +3902,17 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 							stop();
 							setNotice("播出音频已断开，请重新启用");
 						} else {
-							active.current = { runId: result.runId, key: reply.key };
+							const playback = active.current = { runId: result.runId, key: reply.key };
 							setLine(reply.text.slice(0, 500));
 							speech.speak(reply.text, persona.voiceId, result.runId, {
 								owner: owner.current, key: reply.key,
 								done: (ok) => {
+									if (active.current !== playback || lifecycle.signal.aborted) return;
+									const at = Date.now();
+									const action = ok && REPLY_GESTURE_POSES.has(reply.replyGesture) ? reply.replyGesture : null;
+									setGesture(action ? { action, at } : null);
+									gestureUntil.current = action ? at + REPLY_GESTURE_MS : 0;
 									completed.current = { key: reply.key, ok };
-									active.current = null;
 									setLine("");
 								},
 							});
@@ -3738,6 +3923,9 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 					if (active.current && Date.now() - confirmedAt >= 3500) {
 						handlers.current.speech.stop();
 						active.current = null;
+						completed.current = null;
+						gestureUntil.current = 0;
+						setGesture(null);
 						setLine("");
 					}
 					setNotice("播出连接中断，正在重试");
@@ -3750,9 +3938,12 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 				clearTimeout(timer);
 				if (active.current) handlers.current.speech.stop();
 				active.current = null;
+				completed.current = null;
+				gestureUntil.current = 0;
+				setGesture(null);
 				release();
 			};
-		}, [armed, live, safe, persona?.profileId, release, stop]);
+		}, [armed, live, safe, persona?.profileId, release, stop, setGesture]);
 
 		const enable = async () => {
 			if (armed || unlock.current || safe) return;
@@ -3777,15 +3968,19 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 		};
 		controls.current = { enable, stop };
 		const test = () => {
-			const text = "大家好，我是" + persona.name + "，现在正在测试直播声音。";
+			const text = "大家好，我是" + persona.name + "。谢谢你来听我说话。现在能听清吗？";
 			setLine(text);
-			speech.speak(text, persona.voiceId, undefined, { owner: owner.current, done: () => setLine("") });
+			setGesture(null);
+			speech.speak(text, persona.voiceId, undefined, { owner: owner.current, done: (ok) => {
+				setLine("");
+				if (ok) setGesture({ action: "greet", at: Date.now() });
+			} });
 		};
 		const outputWindow = useBroadcastWindow({ safe, speaking, listening, subtitle: speaking ? line : "", captionProgress: speech.captionProgress, level: speech.level,
-			profileId: persona?.profileId }, owner);
+			profileId: persona?.profileId, gesture, talkFrame: speech.talkFrame }, owner);
 		useEffect(() => {
-			publish({ speaking, listening, subtitle: speaking ? line : "", captionProgress: speech.captionProgress, mouthLevel: speech.level });
-		}, [publish, speaking, listening, line, speech.level, speech.captionProgress]);
+			publish({ speaking, listening, subtitle: speaking ? line : "", captionProgress: speech.captionProgress, mouthLevel: speech.level, gesture, talkFrame: speech.talkFrame });
+		}, [publish, speaking, listening, line, speech.level, speech.captionProgress, speech.talkFrame, gesture]);
 
 		return h("section", { className: "dfy-inline-stage", hidden: !visible, "aria-label": "插件内直播画面" },
 			h("div", { className: "dfy-inline-stage-controls" },
@@ -3795,6 +3990,7 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 						"aria-controls": drawerOpen ? "dfy-stage-settings-drawer" : undefined,
 						onClick: () => { setDrawerOpen(true); void refresh(); } }, "舞台设置"),
 					h(Badge, { tone: "idle", text: layout === "landscape" ? original?.name || "横屏 · 16:9" : "竖屏 · 9:16" })),
+				persona?.talkLikeYou ? h(Badge, { tone: "idle", text: "TalkLikeYou 肖像渲染" }) : null,
 				h("div", { className: "dfy-actions" },
 					h(Btn, { tone: "primary", disabled: outputWindow.pending,
 						onClick: () => outputWindow.control("open") }, outputWindow.pending ? "正在操作…" :
@@ -3813,7 +4009,7 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 				h("p", { className: "dfy-stage-health", role: "status" }, health.notice)),
 			h("div", { className: "dfy-inline-stage-frame" },
 				h(BroadcastPicture, { persona, layout, scene: settings?.scene || preview?.scene, artwork, visible, live, safe, speaking, listening, line, captionProgress: speech.captionProgress,
-					mouthLevel: speech.level, dialogue: motion.dialogue, engaged: motion.engaged, turns, onFrame: health.onFrame })),
+					mouthLevel: speech.level, dialogue: motion.dialogue, engaged: motion.engaged, turns, onFrame: health.onFrame, talkFrame: speech.talkFrame })),
 			visible && drawerOpen && settings ? h(StageSettingsDrawer, { settings, catalog, reloadCatalog, refresh, onClose: closeDrawer }) : null);
 	}
 
@@ -3895,12 +4091,13 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 		const [notice, setNotice] = useState("");
 		const [sending, setSending] = useState(false);
 		const [spoken, setSpoken] = useState(null);
+		const [gesture, setGesture] = useReplyGesture();
 		const sendingRef = useRef(false);
 		const request = useRef(0);
 		const answered = useRef(new Set());
 		const [automaticDraft, setAutomaticDraft] = useState(null);
 		const playback = useRef({ runId: undefined, seen: new Set() });
-		const speech = useRoleSpeech(persona?.profileId);
+		const speech = useRoleSpeech(persona?.profileId, undefined, persona?.talkLikeYou);
 		const mic = useLocalRecognition(setText);
 		const sample = useRef(null);
 		const scroll = useRef(null);
@@ -3943,8 +4140,8 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 		const caption = activeTurn?.answer?.text || "";
 		useEffect(() => {
 			publish({ speaking: speech.phase === "speaking", listening: mic.phase === "listening" || !!busyTurn || speech.phase === "pending",
-				subtitle: caption.slice(0, 500), captionProgress: speech.captionProgress, mouthLevel: speech.level, message: activeTurn });
-		}, [publish, speech.phase, speech.level, speech.captionProgress, mic.phase, !!busyTurn, caption, activeTurn?.id, activeTurn?.text, activeTurn?.author]);
+				subtitle: caption.slice(0, 500), captionProgress: speech.captionProgress, mouthLevel: speech.level, message: activeTurn, gesture, talkFrame: speech.talkFrame });
+		}, [publish, speech.phase, speech.level, speech.captionProgress, speech.talkFrame, mic.phase, !!busyTurn, caption, activeTurn?.id, activeTurn?.text, activeTurn?.author, gesture]);
 		useEffect(() => {
 			if (follow.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
 		}, [latest?.id, latestAnswer?.id, busyTurn?.id, busyTurn?.draft]);
@@ -3952,8 +4149,14 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 		const play = (turn) => {
 			playback.current.seen.add(turn.answer.playbackKey);
 			setSpoken(turn);
+			setGesture(null);
 			sample.current?.pause();
-			speech.speak(turn.answer.text, voiceId, state?.id || undefined);
+			const runId = state?.id;
+			speech.speak(turn.answer.text, voiceId, runId || undefined, { done: (ok) => {
+				if (ok && playback.current.runId === runId && REPLY_GESTURE_POSES.has(turn.replyGesture)) {
+					setGesture({ action: turn.replyGesture, at: Date.now() });
+				}
+			} });
 		};
 		useEffect(() => {
 			if (!state) return;
@@ -3961,6 +4164,7 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 				if (playback.current.runId !== state.id) {
 					speech.stop();
 					setSpoken(null);
+					setGesture(null);
 					playback.current = { runId: state.id, seen: new Set() };
 				}
 				return;
@@ -3970,6 +4174,7 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 				if (queue.runId) {
 					speech.stop();
 					setSpoken(null);
+					setGesture(null);
 				}
 				const previous = queue.runId === undefined ? turns.flatMap((turn) => turn.answer ? [turn.answer.playbackKey] : []) : [];
 				playback.current = { runId: state.id, seen: new Set(previous) };
@@ -3983,10 +4188,10 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 				for (const key of keys) seen.add(key);
 				return;
 			}
-			if (speech.phase !== "idle" || mic.phase !== "idle") return;
+			if (speech.phase !== "idle" || mic.phase !== "idle" || gesture) return;
 			const next = turns.find((turn) => turn.answer && !seen.has(turn.answer.playbackKey));
 			if (next) play(next);
-		}, [state, live, readReplies, speech.phase, mic.phase]);
+		}, [state, live, readReplies, speech.phase, mic.phase, gesture]);
 
 		const reply = async (turn) => {
 			if (answered.current.has(turn.id)) return;
@@ -4105,12 +4310,12 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 					live ? h("label", null, h("input", { type: "checkbox", checked: deep, disabled: sending,
 						onChange: (event) => setDeep(event.target.checked) }), "深度回复") : null,
 					mic.phase === "idle"
-						? h(Btn, { disabled: speech.phase !== "idle", onClick: () => { sample.current?.pause(); mic.start(); } }, "麦克风")
+						? h(Btn, { disabled: speech.phase !== "idle", onClick: () => { setGesture(null); sample.current?.pause(); mic.start(); } }, "麦克风")
 						: h(Btn, { disabled: mic.phase === "stopping", onClick: mic.stop }, mic.phase === "checking" ? "取消识别" : "结束识别"),
 					!live ? h("label", null, h("input", { type: "checkbox", checked: readReplies,
 						onChange: (event) => {
 							setReadReplies(event.target.checked);
-							if (!event.target.checked && speech.phase !== "idle") speech.stop();
+							if (!event.target.checked) { setGesture(null); if (speech.phase !== "idle") speech.stop(); }
 						} }), "自动朗读") : null,
 					speech.phase !== "idle" ? h(Btn, { onClick: speech.stop }, "停止朗读") : null)),
 			h("p", { className: "dfy-caption", role: "status" }, notice || mic.note || speech.note || (busyTurn ? "主播正在组织回复…" : "")),
@@ -4123,7 +4328,7 @@ window.__ModuleLoader__.load({ id: "dsh-dafeiyu-evolve", factory: (require) => {
 						onError: () => setSampleError(true) }),
 					sampleError ? h("p", { className: "dfy-caption", role: "status" }, "官方录音暂不可用") : null) : null,
 				h(Btn, { disabled: speech.phase !== "idle" || mic.phase !== "idle",
-					onClick: () => { sample.current?.pause(); setSpoken(null); speech.speak(sampleLine, voiceId); } }, "试听互动声线")) : null);
+					onClick: () => { sample.current?.pause(); setSpoken(null); setGesture(null); speech.speak(sampleLine, voiceId); } }, "试听互动声线")) : null);
 	}
 
 	function Workbench({ status, act, busy, pending, settings, preview, catalog, reloadPreview, refresh, goTab, connected, emergency, liveCaption }) {
